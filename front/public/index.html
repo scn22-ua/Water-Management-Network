@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Water Management Network - Front Publico (Release 2)</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background-color: #ffffff; color: #000000; }
+        h1 { font-size: 18px; margin-bottom: 2px; border-bottom: 1px solid #000000; padding-bottom: 4px; }
+        .subtitulo { font-size: 12px; color: #555555; margin-bottom: 12px; }
+        .info-red { background-color: #f0f0f0; border: 1px solid #bbbbbb; padding: 6px 10px; font-size: 12px; margin-bottom: 14px; }
+        .seccion-titulo { font-size: 14px; font-weight: bold; margin: 16px 0 6px 0; border-bottom: 1px solid #cccccc; padding-bottom: 2px; }
+        .caja-resumen { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+        .resumen-item { flex: 1; min-width: 100px; background: #f8f8f8; border: 1px solid #cccccc; padding: 8px; text-align: center; }
+        .resumen-item .num { font-size: 22px; font-weight: bold; }
+        .resumen-item .lbl { font-size: 11px; color: #555555; text-transform: uppercase; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 12px; }
+        th, td { border: 1px solid #bbbbbb; padding: 5px 7px; text-align: left; }
+        th { background-color: #e8e8e8; font-weight: bold; }
+        tr:nth-child(even) { background-color: #f5f5f5; }
+        .estado { display: inline-block; padding: 2px 6px; font-size: 11px; font-weight: bold; border: 1px solid #999999; }
+        .estado-disponible { background-color: #d4edda; color: #155724; }
+        .estado-regando    { background-color: #cce5ff; color: #004085; }
+        .estado-fuga       { background-color: #f8d7da; color: #721c24; }
+        .estado-bloqueada  { background-color: #fff3cd; color: #856404; }
+        .estado-desconectada { background-color: #e2e3e5; color: #383d41; }
+        .tag-ok   { background-color: #d4edda; color: #155724; border: 1px solid #aaaaaa; padding: 1px 5px; font-size: 11px; font-weight: bold; }
+        .tag-no   { background-color: #f8d7da; color: #721c24; border: 1px solid #aaaaaa; padding: 1px 5px; font-size: 11px; font-weight: bold; }
+        .tag-warn { background-color: #fff3cd; color: #856404; border: 1px solid #aaaaaa; padding: 1px 5px; font-size: 11px; font-weight: bold; }
+        button { background-color: #e8e8e8; border: 1px solid #999999; color: #000000; padding: 3px 7px; font-size: 11px; cursor: pointer; margin-right: 3px; }
+        button:hover { background-color: #d0d0d0; }
+        .btn-revocar { background-color: #f8d7da; border-color: #aa6666; color: #721c24; }
+        .btn-revocar:hover { background-color: #f0b8bc; }
+        .grid-dos-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+        @media (max-width: 900px) { .grid-dos-col { grid-template-columns: 1fr; } }
+        .caja-logs { border: 1px solid #bbbbbb; background-color: #fafafa; height: 180px; overflow-y: scroll; font-family: "Courier New", monospace; font-size: 11.5px; padding: 6px 8px; color: #333333; }
+        .log-item { padding: 2px 0; border-bottom: 1px solid #eeeeee; }
+        #avisoError { display: none; background: #f8d7da; border: 1px solid #aa6666; color: #721c24; padding: 8px 10px; font-size: 12px; margin-bottom: 12px; }
+    </style>
+</head>
+<body>
+    <h1>Water Management Network - Front Publico (API_Central)</h1>
+    <div class="subtitulo">Cuadro de monitorizacion distribuida: Estaciones, Seguridad, Clima (WM_W), Operarios y Auditoria</div>
+
+    <div id="avisoError"></div>
+
+    <div class="info-red">
+        Fuente de datos: <strong id="txtApiUrl">/api/central/status</strong> &nbsp;|&nbsp;
+        Ultima actualizacion: <strong id="txtTimestamp">-</strong>
+    </div>
+
+    <div class="seccion-titulo">Resumen de Estado</div>
+    <div class="caja-resumen">
+        <div class="resumen-item"><div class="num" id="kpiTotal">0</div><div class="lbl">Total WS</div></div>
+        <div class="resumen-item"><div class="num" id="kpiDisp" style="color:#155724;">0</div><div class="lbl">Disponibles</div></div>
+        <div class="resumen-item"><div class="num" id="kpiReg" style="color:#004085;">0</div><div class="lbl">Regando</div></div>
+        <div class="resumen-item"><div class="num" id="kpiFuga" style="color:#721c24;">0</div><div class="lbl">Con Fuga</div></div>
+        <div class="resumen-item"><div class="num" id="kpiFuera" style="color:#856404;">0</div><div class="lbl">Fuera Serv.</div></div>
+        <div class="resumen-item"><div class="num" id="kpiClima" style="color:#721c24;">0</div><div class="lbl">Alertas Clima</div></div>
+        <div class="resumen-item"><div class="num" id="kpiClaves" style="color:#155724;">0</div><div class="lbl">Claves Activas</div></div>
+    </div>
+
+    <div class="seccion-titulo">Estaciones de Riego (WS) - Seguridad, Clima y Estado</div>
+    <table>
+        <thead>
+            <tr>
+                <th>ID</th>
+                <th>Ubicacion</th>
+                <th>Registro</th>
+                <th>Token</th>
+                <th>Clave Sim.</th>
+                <th>Ciudad / Clima</th>
+                <th>Estado</th>
+                <th>Caudal / Vol</th>
+                <th>Operario</th>
+                <th>Acciones</th>
+            </tr>
+        </thead>
+        <tbody id="tablaEstaciones">
+            <tr><td colspan="10" style="text-align:center;color:#777;padding:14px;">Cargando desde API_Central...</td></tr>
+        </tbody>
+    </table>
+
+    <div class="grid-dos-col">
+        <div>
+            <div class="seccion-titulo">Operarios de Campo (FO)</div>
+            <table>
+                <thead>
+                    <tr><th>ID</th><th>Nombre</th><th>Estacion en Servicio</th></tr>
+                </thead>
+                <tbody id="tablaOperarios"></tbody>
+            </table>
+        </div>
+        <div>
+            <div class="seccion-titulo">Eventos de Sistema y Alertas WM_W</div>
+            <div class="caja-logs" id="cajaLogs"></div>
+        </div>
+    </div>
+
+    <div class="seccion-titulo">Registro de Auditoria de Seguridad (audit_logs)</div>
+    <div class="caja-logs" id="cajaAuditoria" style="height: 200px;"></div>
+
+    <script>
+        fetch('/config.json')
+            .then(r => r.json())
+            .then(cfg => {
+                if (cfg.apiCentralUrl) {
+                    document.getElementById('txtApiUrl').innerText = cfg.apiCentralUrl + '/api/central/status';
+                }
+            }).catch(() => {});
+
+        function obtenerEtiquetaEstado(status) {
+            switch(status) {
+                case 'AVAILABLE': return '<span class="estado estado-disponible">DISPONIBLE</span>';
+                case 'WATERING':  return '<span class="estado estado-regando">REGANDO</span>';
+                case 'LEAK':      return '<span class="estado estado-fuga">FUGA</span>';
+                case 'OUT_OF_SERVICE': return '<span class="estado estado-bloqueada">OUT OF SERVICE</span>';
+                default: return '<span class="estado estado-desconectada">DESCONECTADA</span>';
+            }
+        }
+
+        async function cargarEstado() {
+            const aviso = document.getElementById('avisoError');
+            try {
+                const res = await fetch('/api/central/status');
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                aviso.style.display = 'none';
+
+                document.getElementById('txtTimestamp').innerText = data.timestamp || '-';
+                renderizarResumen(data.stations || []);
+                renderizarEstaciones(data.stations || []);
+                renderizarOperarios(data.operators || []);
+                renderizarLogs(data.logs || []);
+                renderizarAuditoria(data.audit_logs || []);
+            } catch (err) {
+                aviso.innerText = 'Error conectando con API_Central: ' + err.message;
+                aviso.style.display = 'block';
+            }
+        }
+
+        function renderizarResumen(stations) {
+            let disp=0, reg=0, fuga=0, fuera=0, clima=0, claves=0;
+            for (const s of stations) {
+                if (s.status === 'AVAILABLE') disp++;
+                else if (s.status === 'WATERING') reg++;
+                else if (s.status === 'LEAK') fuga++;
+                else if (s.status === 'OUT_OF_SERVICE') fuera++;
+                if (s.weather_alert) clima++;
+                if (s.has_sym_key) claves++;
+            }
+            document.getElementById('kpiTotal').innerText = stations.length;
+            document.getElementById('kpiDisp').innerText = disp;
+            document.getElementById('kpiReg').innerText = reg;
+            document.getElementById('kpiFuga').innerText = fuga;
+            document.getElementById('kpiFuera').innerText = fuera;
+            document.getElementById('kpiClima').innerText = clima;
+            document.getElementById('kpiClaves').innerText = claves;
+        }
+
+        function renderizarEstaciones(stations) {
+            const tbody = document.getElementById('tablaEstaciones');
+            if (!stations.length) {
+                tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;">Sin estaciones.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = stations.map(s => {
+                const regTag = s.registered ? '<span class="tag-ok">SI</span>' : '<span class="tag-no">NO</span>';
+                const tokTag = s.has_token ? '<span class="tag-ok">OK</span>' : '<span class="tag-no">NO</span>';
+                const keyTag = s.has_sym_key ? '<span class="tag-ok">ACTIVA</span>' : '<span class="tag-no">REVOCADA</span>';
+                const tempTxt = (s.weather_temp !== null && s.weather_temp !== undefined) ? s.weather_temp.toFixed(1) + ' C' : '-';
+                const climaTag = s.weather_alert
+                    ? `<span class="tag-no">${s.city}: ${tempTxt} (${s.weather_cond}) ALERTA</span>`
+                    : `${s.city}: ${tempTxt} (${s.weather_cond || 'Clear'})`;
+                return `<tr>
+                    <td><strong>${s.id}</strong></td>
+                    <td>${s.location}</td>
+                    <td>${regTag}</td>
+                    <td>${tokTag}</td>
+                    <td>${keyTag}</td>
+                    <td>${climaTag}</td>
+                    <td>${obtenerEtiquetaEstado(s.status)}</td>
+                    <td>${Number(s.flow||0).toFixed(1)} L/m | ${Number(s.accumulated_vol||0).toFixed(1)} L</td>
+                    <td>${s.current_operator || '-'}</td>
+                    <td>
+                        <button onclick="accionWs('${s.id}','START')">Regar 15s</button>
+                        <button onclick="accionWs('${s.id}','BLOCK')">Bloquear</button>
+                        <button onclick="accionWs('${s.id}','ACTIVATE')">Activar</button>
+                        <button class="btn-revocar" onclick="revocarClaves('${s.id}')">Restaurar Claves</button>
+                    </td>
+                </tr>`;
+            }).join('');
+        }
+
+        function renderizarOperarios(ops) {
+            document.getElementById('tablaOperarios').innerHTML = ops.map(o => `
+                <tr>
+                    <td><strong>${o.id}</strong></td>
+                    <td>${o.name}</td>
+                    <td>${o.watering_ws ? '<span class="tag-ok">Regando ' + o.watering_ws + '</span>' : 'En espera'}</td>
+                </tr>
+            `).join('');
+        }
+
+        function renderizarLogs(logs) {
+            const caja = document.getElementById('cajaLogs');
+            if (!logs.length) { caja.innerHTML = '<div class="log-item">Sin eventos recientes.</div>'; return; }
+            caja.innerHTML = logs.map(l =>
+                `<div class="log-item">[${l.start_time || '-'}] <strong>${l.ws_id}</strong> (${l.status}): ${l.details}</div>`
+            ).join('');
+        }
+
+        function renderizarAuditoria(audits) {
+            const caja = document.getElementById('cajaAuditoria');
+            if (!audits.length) { caja.innerHTML = '<div class="log-item">Sin registros de auditoria.</div>'; return; }
+            caja.innerHTML = audits.map(a =>
+                `<div class="log-item">[${a.timestamp}] <strong>${a.action}</strong> | Actor: ${a.actor} | IP: ${a.source_ip} | ${a.details}</div>`
+            ).join('');
+        }
+
+        async function accionWs(wsId, action) {
+            await fetch('/api/central/stations/' + encodeURIComponent(wsId) + '/actions', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({action: action, duration: 15})
+            });
+            cargarEstado();
+        }
+
+        async function revocarClaves(wsId) {
+            if (!confirm('¿Revocar las claves de ' + wsId + '? Pasara a OUT OF SERVICE hasta que WM_WS_M vuelva a autenticarse.')) return;
+            await fetch('/api/central/stations/' + encodeURIComponent(wsId) + '/keys', { method: 'DELETE' });
+            cargarEstado();
+        }
+
+        setInterval(cargarEstado, 1500);
+        cargarEstado();
+    </script>
+</body>
+</html>

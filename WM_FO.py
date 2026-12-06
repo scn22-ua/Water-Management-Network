@@ -575,6 +575,19 @@ class FieldOperatorApp:
             print(f"\n   ℹ️ [CENTRAL] {msg}")
             self.add_event("INFO", msg)
 
+        elif status == "TELEMETRY":
+            if ws_id == self.current_ws_id:
+                flow = extra.get("flow", 0.0)
+                vol  = extra.get("accumulated_vol", 0.0)
+                rem  = extra.get("remaining", 0)
+                with self.telem_lock:
+                    self.last_telemetry = {
+                        "flow": round(flow, 1),
+                        "vol":  round(vol, 2),
+                        "remaining": rem
+                    }
+                print(f"   [TELEMETRIA {ws_id}] Caudal: {flow:.1f} L/min | Volumen: {vol:.2f} L | Restante: {rem}s", end="\r")
+
         elif status == "APPROVED":
             print(f"\n   ✅ [AUTORIZADO] {msg}")
             print(f"   🚀 Riego en marcha para la estación {ws_id}...")

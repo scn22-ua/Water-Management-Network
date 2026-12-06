@@ -32,6 +32,7 @@ if sys.platform.startswith('win'):
 
 import common.protocol as protocol
 import common.kafka_config as kconfig
+import common.crypto_utils as crypto_utils
 
 logging.basicConfig(
     level=logging.INFO,
@@ -117,6 +118,7 @@ class WateringStationEngine:
         self.monitor_sock = None
         self.monitor_connected = False
         self.simulated_ko = False  # Alternado con tecla o web para simular fuga al monitor
+        self.sym_key = None  # Clave simétrica única recibida del Monitor tras autenticar en Central
         
         # Estado de riego
         self.is_watering = False
@@ -170,6 +172,7 @@ class WateringStationEngine:
             "current_operator": self.current_operator or "-",
             "simulated_ko": self.simulated_ko,
             "monitor_connected": self.monitor_connected,
+            "has_sym_key": bool(self.sym_key),
             "monitor_addr": f"{self.monitor_host}:{self.monitor_port}",
             "kafka_broker": self.kafka_broker,
             "web_port": self.web_port,
@@ -192,13 +195,22 @@ class WateringStationEngine:
                 logger.info("✅ Conectado al Monitor WM_WS_M con éxito.")
 
                 while self.running:
-                    # Esperar PING del monitor
+                    # Esperar PING o actualización de clave del monitor
                     msg = protocol.recv_frame(s, send_ack=False, timeout=10.0)
                     if not msg:
                         break
                     
-                    if "PING" in msg:
-                        # Si está en modo KO simulado, responder KO, de lo contrario OK
+                    if msg.startswith(f"KEY{protocol.DELIMITER}"):
+                        self.sym_key = msg.split(protocol.DELIMITER, 1)[1].strip()
+                        self.add_event("SEGURIDAD", "Clave simétrica recibida desde Monitor.")
+                        logger.info(f"Clave simétrica actualizada para {self.ws_id}.")
+                    elif msg == "KEY_REVOKED":
+                        self.sym_key = None
+                        if self.is_watering:
+                            self.stop_requested = True
+                        self.add_event("SEGURIDAD", "Clave simétrica REVOCADA. Esperando re-autenticación.")
+                        logger.warning(f"Clave simétrica revocada en {self.ws_id}.")
+                    elif "PING" in msg:
                         if self.simulated_ko:
                             protocol.send_frame(s, "KO", wait_ack=False)
                         else:
@@ -256,6 +268,16 @@ class WateringStationEngine:
                             target_ws = data.get("ws_id")
                             # Procesar si es para esta estación o para todas
                             if target_ws in (self.ws_id, "ALL"):
+                                if data.get("encrypted"):
+                                    if not self.sym_key:
+                                        logger.warning(f"Orden cifrada ignorada en {self.ws_id}: sin clave simétrica.")
+                                        continue
+                                    decrypted = crypto_utils.decrypt_json(data.get("payload", ""), self.sym_key)
+                                    if decrypted is None:
+                                        logger.error(f"Error al descifrar orden Kafka en {self.ws_id} (posible MITM o clave revocada).")
+                                        self.add_event("SEGURIDAD", "Orden Kafka rechazada: fallo de descifrado.")
+                                        continue
+                                    data = decrypted
                                 self.process_command(data)
             except Exception as e:
                 logger.error(f"Error procesando comandos Kafka: {e}")
@@ -343,7 +365,12 @@ class WateringStationEngine:
             }
             if self.producer:
                 try:
-                    self.producer.send(kconfig.TOPIC_TELEMETRY, telemetry)
+                    wire_telem = {
+                        "ws_id": self.ws_id,
+                        "encrypted": True,
+                        "payload": crypto_utils.encrypt_json(telemetry, self.sym_key)
+                    } if self.sym_key else telemetry
+                    self.producer.send(kconfig.TOPIC_TELEMETRY, wire_telem)
                     self.producer.flush()
                 except Exception as e:
                     logger.error(f"Error enviando telemetria Kafka: {e}")
@@ -378,7 +405,12 @@ class WateringStationEngine:
         }
         if self.producer:
             try:
-                self.producer.send(kconfig.TOPIC_TELEMETRY, final_payload)
+                wire_final = {
+                    "ws_id": self.ws_id,
+                    "encrypted": True,
+                    "payload": crypto_utils.encrypt_json(final_payload, self.sym_key)
+                } if self.sym_key else final_payload
+                self.producer.send(kconfig.TOPIC_TELEMETRY, wire_final)
                 self.producer.flush()
             except Exception as e:
                 logger.error(f"Error enviando mensaje final de riego: {e}")

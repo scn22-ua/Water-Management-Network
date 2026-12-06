@@ -1,0 +1,9 @@
+{
+  "name": "wm-front",
+  "version": "1.0.0",
+  "description": "Modulo Web Publico (Front) - Water Management Release 2",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

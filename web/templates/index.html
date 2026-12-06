@@ -61,6 +61,8 @@
             <tr>
                 <th>Estacion</th>
                 <th>Ubicacion</th>
+                <th>Seguridad (Reg/Clave)</th>
+                <th>Clima (WM_W)</th>
                 <th>Estado</th>
                 <th>Caudal (L/min)</th>
                 <th>Volumen Total (L)</th>
@@ -69,12 +71,16 @@
             </tr>
         </thead>
         <tbody id="tablaEstaciones">
-            <tr><td colspan="7" style="text-align:center;color:#777777;padding:16px;">Cargando informacion de estaciones...</td></tr>
+            <tr><td colspan="9" style="text-align:center;color:#777777;padding:16px;">Cargando informacion de estaciones...</td></tr>
         </tbody>
     </table>
     <div class="seccion-titulo">Registro de Eventos del Sistema</div>
     <div class="caja-logs" id="cajaLogs">
         <div class="log-item">Sin eventos registrados.</div>
+    </div>
+    <div class="seccion-titulo">Registro de Auditoria (Seguridad y Operaciones)</div>
+    <div class="caja-logs" id="cajaAuditoria">
+        <div class="log-item">Sin registros de auditoria.</div>
     </div>
 
     <div class="modal" id="modalRiego">
@@ -103,6 +109,7 @@
                     actualizarTabla(data.stations || []);
                     actualizarResumen(data.stations || []);
                     actualizarLogs(data.logs || []);
+                    actualizarAuditoria(data.audit_logs || []);
                 })
                 .catch(function(err) { console.error("Error al obtener datos:", err); });
         }
@@ -139,16 +146,21 @@
         function actualizarTabla(stations) {
             var tbody=document.getElementById('tablaEstaciones');
             if(!stations||stations.length===0) {
-                tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:#777777;padding:16px;">No hay estaciones registradas.</td></tr>';
+                tbody.innerHTML='<tr><td colspan="9" style="text-align:center;color:#777777;padding:16px;">No hay estaciones registradas.</td></tr>';
                 return;
             }
             var html='';
             for(var i=0;i<stations.length;i++) {
                 var s=stations[i];
                 var wsPort=calcularPuertoWs(s.id);
+                var segTxt=(s.registered?'REG':'NO-REG')+' / '+(s.sym_key?'CLAVE OK':'SIN CLAVE');
+                var tempTxt=(s.weather_temp!==null&&s.weather_temp!==undefined)?Number(s.weather_temp).toFixed(1)+' C':'-';
+                var climaTxt=(s.city||'Alicante')+': '+tempTxt+(s.weather_alert?' [ALERTA]':'');
                 html+='<tr>';
                 html+='<td><strong>'+s.id+'</strong></td>';
                 html+='<td>'+s.location+'</td>';
+                html+='<td>'+segTxt+'</td>';
+                html+='<td>'+climaTxt+'</td>';
                 html+='<td>'+obtenerEtiquetaEstado(s.status)+'</td>';
                 html+='<td>'+(s.flow||0).toFixed(1)+'</td>';
                 html+='<td>'+(s.accumulated_vol||0).toFixed(1)+'</td>';
@@ -157,10 +169,21 @@
                 html+='<button onclick="abrirModal(\''+s.id+'\')">Regar</button>';
                 html+='<button onclick="enviarAccion(\''+s.id+'\',\'BLOCK\')">Bloquear</button>';
                 html+='<button onclick="enviarAccion(\''+s.id+'\',\'ACTIVATE\')">Activar</button>';
+                html+='<button onclick="enviarAccion(\''+s.id+'\',\'REVOKE_KEYS\')" style="background:#f8d7da;color:#721c24;">Restaurar Claves</button>';
                 html+='<a href="http://localhost:'+wsPort+'" target="_blank" class="btn btn-panel">Panel '+s.id+'</a>';
                 html+='</td></tr>';
             }
             tbody.innerHTML=html;
+        }
+        function actualizarAuditoria(audits) {
+            var caja=document.getElementById('cajaAuditoria');
+            if(!audits||audits.length===0) { caja.innerHTML='<div class="log-item">Sin registros de auditoria.</div>'; return; }
+            var html='';
+            for(var i=0;i<audits.length;i++) {
+                var a=audits[i];
+                html+='<div class="log-item">['+a.timestamp+'] <strong>'+a.action+'</strong> | Actor: '+a.actor+' | IP: '+a.source_ip+' | '+a.details+'</div>';
+            }
+            caja.innerHTML=html;
         }
         function actualizarLogs(logs) {
             var caja=document.getElementById('cajaLogs');

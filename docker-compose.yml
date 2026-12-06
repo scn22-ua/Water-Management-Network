@@ -1,6 +1,50 @@
 services:
 
   # ═══════════════════════════════════════════════════════════════
+  #  MÓDULOS NUEVOS RELEASE 2: WM_Registry, WM_W y Front (Node.js)
+  # ═══════════════════════════════════════════════════════════════
+  wm_registry:
+    build: { context: ., dockerfile: Dockerfile.app }
+    image: wm_app:latest
+    container_name: wm_registry
+    command: python -u WM_Registry.py --port 9200
+    ports: ["9200:9200"]
+    volumes:
+      - ./database:/app/database
+      - ./certs:/app/certs
+    networks: [wm_network]
+    restart: unless-stopped
+    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+
+  wm_w:
+    image: wm_app:latest
+    container_name: wm_w
+    command: python -u WM_W.py ${API_CENTRAL_URL} --web-port 5000
+    ports: ["5000:5000"]
+    networks: [wm_network]
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONIOENCODING=utf-8
+      - API_CENTRAL_URL=${API_CENTRAL_URL}
+      - OPENWEATHER_API_KEY=${OPENWEATHER_API_KEY}
+
+  wm_front:
+    build:
+      context: ./front
+      dockerfile: Dockerfile
+    image: wm_front:latest
+    container_name: wm_front
+    ports: ["8080:8080"]
+    networks: [wm_network]
+    restart: unless-stopped
+    environment:
+      - PORT=8080
+      - API_CENTRAL_URL=${API_CENTRAL_URL}
+
+  # ═══════════════════════════════════════════════════════════════
   #  WS-01  (Monitor: 9101 | Web: 3001)
   # ═══════════════════════════════════════════════════════════════
   wm_ws_m_01:
@@ -10,7 +54,7 @@ services:
     command: python -u WM_WS_M.py 9101 ${CENTRAL_WS_ADDR} WS-01
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_01:
     image: wm_app:latest
@@ -33,7 +77,7 @@ services:
     command: python -u WM_WS_M.py 9102 ${CENTRAL_WS_ADDR} WS-02
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_02:
     image: wm_app:latest
@@ -56,7 +100,7 @@ services:
     command: python -u WM_WS_M.py 9103 ${CENTRAL_WS_ADDR} WS-03
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_03:
     image: wm_app:latest
@@ -79,7 +123,7 @@ services:
     command: python -u WM_WS_M.py 9104 ${CENTRAL_WS_ADDR} WS-04
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_04:
     image: wm_app:latest
@@ -102,7 +146,7 @@ services:
     command: python -u WM_WS_M.py 9105 ${CENTRAL_WS_ADDR} WS-05
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_05:
     image: wm_app:latest
@@ -125,7 +169,7 @@ services:
     command: python -u WM_WS_M.py 9106 ${CENTRAL_WS_ADDR} WS-06
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_06:
     image: wm_app:latest
@@ -148,7 +192,7 @@ services:
     command: python -u WM_WS_M.py 9107 ${CENTRAL_WS_ADDR} WS-07
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_07:
     image: wm_app:latest
@@ -171,7 +215,7 @@ services:
     command: python -u WM_WS_M.py 9108 ${CENTRAL_WS_ADDR} WS-08
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_08:
     image: wm_app:latest
@@ -194,7 +238,7 @@ services:
     command: python -u WM_WS_M.py 9109 ${CENTRAL_WS_ADDR} WS-09
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_09:
     image: wm_app:latest
@@ -217,7 +261,7 @@ services:
     command: python -u WM_WS_M.py 9110 ${CENTRAL_WS_ADDR} WS-10
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_10:
     image: wm_app:latest
@@ -240,7 +284,7 @@ services:
     command: python -u WM_WS_M.py 9111 ${CENTRAL_WS_ADDR} WS-11
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_11:
     image: wm_app:latest
@@ -263,7 +307,7 @@ services:
     command: python -u WM_WS_M.py 9112 ${CENTRAL_WS_ADDR} WS-12
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_12:
     image: wm_app:latest
@@ -286,7 +330,7 @@ services:
     command: python -u WM_WS_M.py 9113 ${CENTRAL_WS_ADDR} WS-13
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_13:
     image: wm_app:latest
@@ -309,7 +353,7 @@ services:
     command: python -u WM_WS_M.py 9114 ${CENTRAL_WS_ADDR} WS-14
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_14:
     image: wm_app:latest
@@ -332,7 +376,7 @@ services:
     command: python -u WM_WS_M.py 9115 ${CENTRAL_WS_ADDR} WS-15
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
 
   wm_ws_e_15:
     image: wm_app:latest
