@@ -22,8 +22,12 @@ import socket
 import threading
 import datetime
 import logging
+import requests
+import urllib3
 from flask import Flask, render_template, jsonify, request
 from flask_cors import CORS
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 if sys.platform.startswith('win'):
     try:
@@ -140,6 +144,24 @@ class CentralSystem:
                 logger.info(f"Solicitud de autenticación de estación: {ws_id} desde {client_ip}")
 
                 st = db.get_station(ws_id)
+                registry_url = os.environ.get("REGISTRY_URL", "").rstrip("/")
+
+                # Si no está validada localmente y hay REGISTRY_URL configurado, verificar vía API REST
+                if (not st or not st.get("registered") or st.get("auth_token") != auth_token) and registry_url and auth_token:
+                    try:
+                        vr = requests.post(
+                            f"{registry_url}/api/registry/verify",
+                            json={"ws_id": ws_id, "auth_token": auth_token},
+                            verify=False,
+                            timeout=5
+                        )
+                        if vr.status_code == 200 and vr.json().get("valid"):
+                            db.register_station_registry(ws_id, location, auth_token)
+                            st = db.get_station(ws_id)
+                            logger.info(f"Token de {ws_id} verificado vía API REST de WM_Registry.")
+                    except Exception as re_err:
+                        logger.warning(f"No se pudo verificar contra WM_Registry ({registry_url}): {re_err}")
+
                 if not st or not st.get("registered"):
                     reason = f"Estación {ws_id} no registrada en WM_Registry"
                     logger.warning(f"Autenticación denegada ({ws_id}): {reason}")
