@@ -1,0 +1,8 @@
+# Ciudades de las estaciones para WM_W (se recarga en caliente al guardar, sin reiniciar).
+# Formato: <ID_ESTACION> <CIUDAD>[,<PAIS>]
+# Ejemplo para probar una alerta real: WS-01 Oslo
+WS-01 Alicante,ES
+WS-02 Alicante,ES
+WS-03 Alicante,ES
+WS-04 Madrid,ES
+WS-05 Alicante,ES

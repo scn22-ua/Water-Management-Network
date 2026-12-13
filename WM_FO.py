@@ -32,6 +32,18 @@ if sys.platform.startswith('win'):
         pass
 
 import common.kafka_config as kconfig
+
+
+def _local_ip() -> str:
+    """IP local con la que este equipo sale a la red (sin enviar tráfico real)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "-"
 import common.protocol as protocol
 
 logging.basicConfig(
@@ -104,7 +116,7 @@ FO_HTML = """<!DOCTYPE html>
             <h1>Operario de Campo: {{ fo_id }}</h1>
             <div class="subtitulo">Panel local de solicitudes y recepcion de telemetria</div>
         </div>
-        <a href="http://localhost:3000" target="_blank" class="enlace-central">Panel Central (Puerto 3000)</a>
+        <a href="https://localhost:3000" target="_blank" class="enlace-central">Panel Central (Puerto 3000)</a>
     </div>
 
     <div id="mensajeAviso">Accion ejecutada correctamente.</div>
@@ -637,6 +649,7 @@ class FieldOperatorApp:
             "operator_id": self.operator_id,
             "ws_id": ws_id,
             "duration": duration_sec,
+            "source_ip": _local_ip(),  # IP del operario para la auditoría de la Central
             "timestamp": time.time()
         }
 

@@ -8,7 +8,7 @@ Parámetros:
 
 Funcionalidades Release 2:
     * Autenticación de WM_WS_M validando credenciales emitidas por WM_Registry
-    * Generación y distribución de clave simétrica ÚNICA por WS (Fernet AES-128-CBC + HMAC)
+    * Generación y distribución de clave simétrica ÚNICA por WS (AES-256-GCM)
     * Revocación / Restauración de claves ante vulnerabilidades
     * Cifrado simétrico en canal sockets y colas Kafka entre Central y WS
     * Integración de API_Central (RESTful) y registro de Auditoría estructurado
@@ -39,6 +39,7 @@ if sys.platform.startswith('win'):
 import common.protocol as protocol
 import common.kafka_config as kconfig
 import common.crypto_utils as crypto_utils
+import common.registry_tls as registry_tls
 import database.db as db
 from API_Central import api_central_bp, bind_central
 
@@ -62,6 +63,11 @@ logging.getLogger('werkzeug').setLevel(logging.WARNING)
 class CentralSystem:
     def __init__(self, socket_port: int, kafka_broker: str, web_port: int = 3000):
         self.socket_port = socket_port
+        # Par RSA-2048 de la Central para el handshake híbrido (RSA-OAEP + AES-256-GCM)
+        rsa_key_path = os.path.join(crypto_utils.default_cert_dir(), "central_rsa.key")
+        self.rsa_private_key = crypto_utils.load_or_create_rsa_keypair(rsa_key_path)
+        self.rsa_public_b64 = crypto_utils.public_key_to_b64(self.rsa_private_key)
+        logger.info(f"Clave pública RSA de la Central (SHA-256): {crypto_utils.public_key_fingerprint(self.rsa_public_b64)}")
         self.fo_auth_port = socket_port + 1
         self.kafka_broker = kafka_broker
         self.web_port = web_port
@@ -76,6 +82,7 @@ class CentralSystem:
         self.producer = None
         self.consumer_thread = None
 
+        self.last_known_ip = {}  # operator_id/ws_id -> última IP conocida (auditoría)
         self.recent_events = []
         self.events_lock = threading.Lock()
 
@@ -127,7 +134,11 @@ class CentralSystem:
         logger.info(f"Nueva conexión socket entrante desde {addr}")
         ws_id = None
         sym_key = None
+        session_key = None  # Clave temporal acordada con RSA solo para el handshake
         try:
+            # 0. HELLO: la Central envía su clave pública RSA (inicio del esquema híbrido)
+            protocol.send_frame(sock, f"HELLO{protocol.DELIMITER}{self.rsa_public_b64}", wait_ack=True, timeout=15.0)
+
             msg = protocol.recv_frame(sock, send_ack=True, timeout=15.0)
             if not msg:
                 sock.close()
@@ -136,48 +147,47 @@ class CentralSystem:
             parts = msg.split(protocol.DELIMITER)
             cmd = parts[0]
 
-            if cmd in ("AUTH", "REGISTER") and len(parts) >= 2:
+            # AUTH#<ws_id>#<RSA-OAEP(clave_sesion)>#<AES_sesion({location, auth_token})>
+            if cmd == "AUTH" and len(parts) >= 4:
                 ws_id = parts[1].strip().upper()
-                location = parts[2].strip() if len(parts) > 2 else "Parque Urbano"
-                auth_token = parts[3].strip() if len(parts) > 3 else ""
-
-                logger.info(f"Solicitud de autenticación de estación: {ws_id} desde {client_ip}")
-
-                st = db.get_station(ws_id)
-                registry_url = os.environ.get("REGISTRY_URL", "").rstrip("/")
-
-                # Si no está validada localmente y hay REGISTRY_URL configurado, verificar vía API REST
-                if (not st or not st.get("registered") or st.get("auth_token") != auth_token) and registry_url and auth_token:
-                    try:
-                        vr = requests.post(
-                            f"{registry_url}/api/registry/verify",
-                            json={"ws_id": ws_id, "auth_token": auth_token},
-                            verify=False,
-                            timeout=5
-                        )
-                        if vr.status_code == 200 and vr.json().get("valid"):
-                            db.register_station_registry(ws_id, location, auth_token)
-                            st = db.get_station(ws_id)
-                            logger.info(f"Token de {ws_id} verificado vía API REST de WM_Registry.")
-                    except Exception as re_err:
-                        logger.warning(f"No se pudo verificar contra WM_Registry ({registry_url}): {re_err}")
-
-                if not st or not st.get("registered"):
-                    reason = f"Estación {ws_id} no registrada en WM_Registry"
+                raw_session = crypto_utils.rsa_decrypt_b64(self.rsa_private_key, parts[2].strip())
+                creds = None
+                if raw_session:
+                    session_key = raw_session.decode("utf-8", errors="replace")
+                    creds = crypto_utils.decrypt_json(parts[3].strip(), session_key, ttl=crypto_utils.MSG_TTL)
+                if not creds:
+                    reason = "Handshake RSA inválido (no se pudieron descifrar las credenciales)"
                     logger.warning(f"Autenticación denegada ({ws_id}): {reason}")
                     db.add_audit_log(ws_id, client_ip, "AUTH_FAILED", reason)
-                    self.add_event(ws_id, "SYSTEM", "AUTH_FAIL", reason)
                     protocol.send_frame(sock, f"AUTH_FAIL{protocol.DELIMITER}{reason}", wait_ack=False)
                     sock.close()
                     ws_id = None
                     return
+                location = (creds.get("location") or "Parque Urbano").strip()
+                auth_token = (creds.get("auth_token") or "").strip()
 
-                if not auth_token or st.get("auth_token") != auth_token:
-                    reason = f"Credencial/token inválido o revocado para {ws_id}"
-                    logger.warning(f"Autenticación denegada ({ws_id}): {reason}")
-                    db.add_audit_log(ws_id, client_ip, "AUTH_FAILED", reason)
-                    self.add_event(ws_id, "SYSTEM", "AUTH_FAIL", reason)
-                    protocol.send_frame(sock, f"AUTH_FAIL{protocol.DELIMITER}{reason}", wait_ack=False)
+                logger.info(f"Solicitud de autenticación de estación: {ws_id} desde {client_ip}")
+
+                # WM_Registry es la fuente de verdad de las credenciales: si hay REGISTRY_URL,
+                # se valida SIEMPRE contra su API REST (así una baja en el Registry surte efecto).
+                remote_valid, remote_reason = self.verify_with_registry(ws_id, auth_token)
+                if remote_valid:
+                    db.register_station_registry(ws_id, location, auth_token)
+                st = db.get_station(ws_id)
+
+                deny_reason = None
+                if remote_valid is False:
+                    deny_reason = remote_reason or f"Credenciales de {ws_id} rechazadas por WM_Registry"
+                elif not st or not st.get("registered"):
+                    deny_reason = f"Estación {ws_id} no registrada en WM_Registry"
+                elif not db.check_station_token(ws_id, auth_token):
+                    deny_reason = f"Credencial/token inválido o revocado para {ws_id}"
+
+                if deny_reason:
+                    logger.warning(f"Autenticación denegada ({ws_id}): {deny_reason}")
+                    db.add_audit_log(ws_id, client_ip, "AUTH_FAILED", deny_reason)
+                    self.add_event(ws_id, "SYSTEM", "AUTH_FAIL", deny_reason)
+                    protocol.send_frame(sock, f"AUTH_FAIL{protocol.DELIMITER}{deny_reason}", wait_ack=False)
                     sock.close()
                     ws_id = None
                     return
@@ -194,10 +204,10 @@ class CentralSystem:
                     db.update_station_status(ws_id, "AVAILABLE")
                     status_msg = "DISPONIBLE"
 
-                # Devolver AUTH_OK#ws_id#sym_key
+                # Devolver AUTH_OK#ws_id#AES_sesion(sym_key): la clave AES nunca viaja en claro
                 protocol.send_frame(
                     sock,
-                    f"AUTH_OK{protocol.DELIMITER}{ws_id}{protocol.DELIMITER}{sym_key}",
+                    f"AUTH_OK{protocol.DELIMITER}{ws_id}{protocol.DELIMITER}{crypto_utils.encrypt_text(sym_key, session_key)}",
                     wait_ack=True
                 )
 
@@ -208,7 +218,11 @@ class CentralSystem:
                 self.add_event(ws_id, "SYSTEM", "AUTH", f"Estación {ws_id} autenticada con clave simétrica ({status_msg})")
                 logger.info(f"Estación {ws_id} autenticada con éxito. Estado: {status_msg}")
             else:
-                db.add_audit_log("UNKNOWN", client_ip, "PROTOCOL_ERROR", f"Trama inicial inesperada: {msg[:40]}")
+                db.add_audit_log("UNKNOWN", client_ip, "PROTOCOL_ERROR", f"Trama inicial inesperada o sin cifrar: {msg[:40]}")
+                try:
+                    protocol.send_frame(sock, f"AUTH_FAIL{protocol.DELIMITER}Se requiere handshake cifrado RSA", wait_ack=False)
+                except Exception:
+                    pass
                 sock.close()
                 return
 
@@ -229,7 +243,7 @@ class CentralSystem:
                     # Descifrar trama si viene con prefijo ENC#
                     if frame.startswith(f"ENC{protocol.DELIMITER}"):
                         cipher_payload = frame.split(protocol.DELIMITER, 1)[1]
-                        plain = crypto_utils.decrypt_text(cipher_payload, current_sym_key)
+                        plain = crypto_utils.decrypt_text(cipher_payload, current_sym_key, ttl=crypto_utils.MSG_TTL)
                         if plain is None:
                             logger.error(f"Error de descifrado en socket de {ws_id} (posible MITM o clave inválida)")
                             db.add_audit_log(ws_id, client_ip, "MITM_OR_KEY_ERROR", "Fallo al descifrar trama socket del Monitor")
@@ -287,19 +301,81 @@ class CentralSystem:
             except Exception:
                 pass
 
+    def actor_ip(self, actor_id: str, reported_ip: str = None) -> str:
+        """IP desde la que actúa un operario o una WS (socket autenticado o IP informada en Kafka)."""
+        sock = None
+        if actor_id:
+            with self.fo_socket_lock:
+                sock = self.authenticated_fo_sockets.get(actor_id)
+            if sock is None:
+                with self.socket_lock:
+                    sock = self.connected_ws_sockets.get(actor_id)
+        if sock is not None:
+            try:
+                return sock.getpeername()[0]
+            except Exception:
+                pass
+        if reported_ip:
+            return str(reported_ip)
+        cached = self.last_known_ip.get(actor_id) if actor_id else None
+        return cached or "-"
+
+    def verify_with_registry(self, ws_id: str, auth_token: str):
+        """
+        Valida las credenciales contra la API REST de WM_Registry por HTTPS (certificado verificado).
+        Devuelve (True, None) si son válidas, (False, motivo) si el Registry las rechaza
+        y (None, motivo) si no hay REGISTRY_URL o el Registry no responde (se usa la BD local).
+        """
+        registry_url = os.environ.get("REGISTRY_URL", "").rstrip("/")
+        if not registry_url or not auth_token:
+            return None, None
+        try:
+            vr = requests.post(
+                f"{registry_url}/api/registry/verify",
+                json={"ws_id": ws_id, "auth_token": auth_token},
+                verify=registry_tls.requests_verify(registry_url),
+                timeout=5
+            )
+            body = {}
+            try:
+                body = vr.json()
+            except Exception:
+                pass
+            if vr.status_code == 200 and body.get("valid"):
+                logger.info(f"Token de {ws_id} verificado vía API REST de WM_Registry.")
+                return True, None
+            if vr.status_code in (400, 401, 403, 404):
+                return False, body.get("error") or f"WM_Registry rechazó las credenciales de {ws_id}"
+            return None, f"Respuesta inesperada de WM_Registry ({vr.status_code})"
+        except Exception as re_err:
+            logger.warning(f"No se pudo verificar contra WM_Registry ({registry_url}): {re_err}")
+            db.add_audit_log("CENTRAL", "-", "REGISTRY_UNREACHABLE", f"No se pudo validar {ws_id} en WM_Registry: {re_err}")
+            return None, str(re_err)
+
     def revoke_ws_keys(self, ws_id: str, source_ip: str = "-") -> bool:
         """
         Revoca/restaura las claves de una WS específica: borra sym_key y auth_token,
         pasa la WS a OUT_OF_SERVICE y cierra su socket activo para obligar a re-autenticar.
         """
+        if not db.get_station(ws_id):
+            return False
+        # La orden BLOCK se envía ANTES de borrar la clave (no se envía nada en claro)
+        self.send_kafka_command(ws_id, "BLOCK", reason="KEYS_REVOKED")
         ok = db.revoke_station_keys(ws_id)
         if not ok:
             return False
-
-        self.send_kafka_command(ws_id, "BLOCK", reason="KEYS_REVOKED")
         with self.socket_lock:
             sock = self.connected_ws_sockets.pop(ws_id, None)
             if sock:
+                try:
+                    # Aviso explícito al Monitor: no debe re-autenticarse solo, sino desde su menú
+                    protocol.send_frame(sock, "KEYS_REVOKED", wait_ack=False, timeout=2.0)
+                except Exception:
+                    pass
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
                 try:
                     sock.close()
                 except Exception:
@@ -416,19 +492,22 @@ class CentralSystem:
             st = db.get_station(target_ws)
             sym_key = st.get("sym_key") if st else None
 
-            if sym_key:
-                wire_msg = {
-                    "ws_id": target_ws,
-                    "encrypted": True,
-                    "payload": crypto_utils.encrypt_json(payload, sym_key)
-                }
-            else:
-                wire_msg = payload
+            if not sym_key:
+                # Sin clave simétrica no se envía nada en claro: la WS está revocada/desconectada
+                # y el Engine ya recibe KEY_REVOKED por su Monitor.
+                if ws_id != "ALL":
+                    logger.warning(f"Orden [{command}] para {target_ws} no enviada: WS sin clave simétrica (no se envía en claro).")
+                continue
+            wire_msg = {
+                "ws_id": target_ws,
+                "encrypted": True,
+                "payload": crypto_utils.encrypt_json(payload, sym_key)
+            }
 
             try:
                 self.producer.send(kconfig.TOPIC_COMMANDS, wire_msg)
                 self.producer.flush()
-                logger.info(f"Orden Kafka enviada [{command}] para {target_ws} (cifrado={bool(sym_key)})")
+                logger.info(f"Orden Kafka cifrada enviada [{command}] para {target_ws}")
             except Exception as e:
                 logger.error(f"Error enviando orden Kafka a {target_ws}: {e}")
 
@@ -501,12 +580,15 @@ class CentralSystem:
         duration = int(req.get("duration", 15))
         req_id = req.get("request_id")
         extra_base = {"request_id": req_id}
+        fo_ip = self.actor_ip(operator_id, req.get("source_ip"))
+        if operator_id and fo_ip != "-":
+            self.last_known_ip[operator_id] = fo_ip
 
         logger.info(f"Solicitud de riego recibida de {operator_id} para {ws_id} ({duration}s)")
 
         op_info = db.get_operator(operator_id)
         if not op_info and operator_id != "CENTRAL":
-            db.add_audit_log(operator_id or "UNKNOWN", "-", "REQUEST_REJECTED", f"Operario no registrado intentó regar {ws_id}")
+            db.add_audit_log(operator_id or "UNKNOWN", fo_ip, "REQUEST_REJECTED", f"Operario no registrado intentó regar {ws_id}")
             self.notify_operator(operator_id, ws_id, "REJECTED", f"Operario {operator_id} no registrado.", extra_base)
             return
 
@@ -518,7 +600,7 @@ class CentralSystem:
             return
 
         if not st.get("registered") or not st.get("sym_key"):
-            db.add_audit_log(operator_id, "-", "REQUEST_REJECTED", f"Denegado riego en {ws_id}: sin registro/clave válida")
+            db.add_audit_log(operator_id, fo_ip, "REQUEST_REJECTED", f"Denegado riego en {ws_id}: sin registro/clave válida")
             self.notify_operator(operator_id, ws_id, "REJECTED", f"Denegado: Estación {ws_id} sin registro o claves revocadas.", extra_base)
             return
 
@@ -549,11 +631,16 @@ class CentralSystem:
         approved_extra = dict(extra_base)
         approved_extra.update({"duration": duration, "ws_id": ws_id})
         self.notify_operator(operator_id, ws_id, "APPROVED", f"Paso 3/3: Riego autorizado en {ws_id}.", approved_extra)
-        db.add_audit_log(operator_id, "-", "WATERING_STARTED", f"Riego iniciado en {ws_id} ({duration}s)")
+        db.add_audit_log(operator_id, fo_ip, "WATERING_STARTED", f"Riego iniciado en {ws_id} ({duration}s)")
         self.add_event(ws_id, operator_id, "WATERING", f"Riego iniciado en {ws_id} ({duration}s)")
 
     def process_ws_telemetry(self, telem: dict):
-        # Descifrar telemetría si viene cifrada con clave simétrica de la WS
+        # Toda la telemetría de las WS debe venir cifrada con su clave simétrica
+        if not telem.get("encrypted"):
+            ws_plain = telem.get("ws_id") or "UNKNOWN"
+            db.add_audit_log(ws_plain, "-", "UNENCRYPTED_REJECTED", "Telemetría Kafka en claro rechazada")
+            logger.warning(f"Telemetría sin cifrar de {ws_plain} rechazada.")
+            return
         if telem.get("encrypted"):
             ws_id = telem.get("ws_id")
             st = db.get_station(ws_id) if ws_id else None
@@ -561,10 +648,14 @@ class CentralSystem:
             if not sym_key:
                 logger.warning(f"Telemetría cifrada recibida para {ws_id} sin clave simétrica válida.")
                 return
-            decrypted = crypto_utils.decrypt_json(telem.get("payload", ""), sym_key)
+            decrypted = crypto_utils.decrypt_json(telem.get("payload", ""), sym_key, ttl=crypto_utils.MSG_TTL)
             if decrypted is None:
-                db.add_audit_log(ws_id or "UNKNOWN", "-", "TELEMETRY_DECRYPT_FAIL", "Fallo al descifrar telemetría Kafka (posible MITM)")
+                db.add_audit_log(ws_id or "UNKNOWN", self.actor_ip(ws_id), "TELEMETRY_DECRYPT_FAIL", "Fallo al descifrar telemetría Kafka (posible MITM)")
                 logger.error(f"Error descifrando telemetría de {ws_id}")
+                return
+            if decrypted.get("ws_id") != ws_id:
+                db.add_audit_log(ws_id or "UNKNOWN", self.actor_ip(ws_id), "TELEMETRY_SPOOF", "ws_id interno no coincide con el sobre cifrado")
+                logger.error(f"Telemetría rechazada: ws_id interno distinto del sobre ({ws_id}).")
                 return
             telem = decrypted
 
@@ -610,7 +701,7 @@ class CentralSystem:
                 "duration_sec": duration,
                 "status": status_text
             })
-            db.add_audit_log(operator_id, "-", "WATERING_FINISHED", f"Fin de riego en {ws_id}: {vol:.2f} L en {duration}s ({status_text})")
+            db.add_audit_log(operator_id, self.actor_ip(operator_id), "WATERING_FINISHED", f"Fin de riego en {ws_id}: {vol:.2f} L en {duration}s ({status_text})")
             self.add_event(ws_id, operator_id, status_text, f"Fin de riego en {ws_id}: {vol:.1f} L en {duration}s")
 
     # =========================================================================
@@ -745,7 +836,8 @@ def main():
     print(f"   * Puerto Sockets WM_WS_M    : {socket_port}")
     print(f"   * Puerto Auth. Operarios FO : {socket_port + 1}")
     print(f"   * Broker Kafka              : {kafka_broker}")
-    print(f"   * Servidor Web + API_Central: http://0.0.0.0:{web_port}")
+    use_ssl = crypto_utils.ssl_enabled("CENTRAL")
+    print(f"   * Servidor Web + API_Central: {'https' if use_ssl else 'http'}://0.0.0.0:{web_port}")
     print("=" * 65)
 
     central_instance = CentralSystem(socket_port, kafka_broker, web_port)
@@ -757,9 +849,15 @@ def main():
     t_fo_auth = threading.Thread(target=central_instance.start_fo_auth_server, daemon=True)
     t_fo_auth.start()
 
-    central_instance.start_kafka()
+    # Kafka en segundo plano: el panel web y API_Central arrancan aunque el broker tarde en responder
+    threading.Thread(target=central_instance.start_kafka, daemon=True).start()
 
-    app.run(host='0.0.0.0', port=web_port, debug=False, use_reloader=False)
+    if use_ssl:
+        cert_path, key_path = crypto_utils.ensure_self_signed_cert(crypto_utils.default_cert_dir(), "central")
+        logger.info(f"API_Central servida por HTTPS con {cert_path} (CN={crypto_utils.CERT_OWNER_NAME})")
+        app.run(host='0.0.0.0', port=web_port, ssl_context=(cert_path, key_path), debug=False, use_reloader=False)
+    else:
+        app.run(host='0.0.0.0', port=web_port, debug=False, use_reloader=False)
 
 
 if __name__ == '__main__':

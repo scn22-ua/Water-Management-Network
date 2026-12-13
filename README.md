@@ -1,5 +1,7 @@
 # Water Management Network
 
+> **Release 2:** guía de despliegue (Railway + Docker Desktop), seguridad (Registry HTTPS, claves únicas por WS, revocación, auditoría, Kafka SASL/SSL opcional) y prueba automática en [DESPLIEGUE.md](DESPLIEGUE.md). Variables de entorno de ejemplo en `.env.example`.
+
 Práctica de Sistemas Distribuidos (26/27).
 
 Es un sistema para controlar y simular el riego de diferentes estaciones.
@@ -39,7 +41,7 @@ python WM_Central.py 9000 caboose.proxy.rlwy.net:37367 --web-port 3000
 Panel web:
 
 ```text
-http://localhost:3000
+https://localhost:3000   (HTTPS, certificado autofirmado a nombre de Sergio Cortes Netlennii)
 ```
 
 ### 2. Estación WS-01
@@ -141,3 +143,60 @@ web/
     templates/
         index.html
 ```
+
+## HTTPS y certificados autofirmados
+
+WM_Registry, WM_Central (web + API_Central) y el front (Node.js) se sirven por **HTTPS**
+con certificados X.509 autofirmados (RSA 2048 + SHA256) generados automáticamente al
+arrancar en la carpeta `certs/` (`registry.crt`, `central.crt`, `front.crt`).
+
+Los certificados llevan los datos del autor en el Subject/Issuer:
+
+```text
+CN = Sergio Cortes Netlennii
+O  = Universidad de Alicante
+OU = Sistemas Distribuidos 26/27 - WaterManagement / <servicio>
+C  = ES, ST = Alicante, L = Alicante
+```
+
+y en el SubjectAltName: `localhost`, `127.0.0.1`, `host.docker.internal`, `wm_registry`,
+`wm_central`, `wm_front`, `wm_w` y lo que se añada en `CERT_EXTRA_HOSTS` (separado por comas).
+Si un certificado no lleva el nombre, le falta un host o está a punto de caducar, se regenera solo.
+
+Ver el certificado: `openssl x509 -in certs/registry.crt -noout -subject -issuer -ext subjectAltName`
+o, en el navegador, el candado de `https://localhost:8080` (front), `https://localhost:3000`
+(central) o `https://localhost:9200/api/registry/stations` (registry). Al ser autofirmado,
+el navegador avisa la primera vez: "Avanzado → Continuar".
+
+Variables útiles:
+
+| Variable | Efecto |
+|---|---|
+| `CERT_OWNER_NAME` | Nombre que aparece en el certificado (por defecto `Sergio Cortes Netlennii`) |
+| `CERT_EXTRA_HOSTS` | Hosts/IPs extra para el SAN (p. ej. el dominio TCP de Railway) |
+| `REGISTRY_SSL`, `CENTRAL_SSL`, `FRONT_SSL` | `1` fuerza HTTPS, `0` fuerza HTTP |
+| `REGISTRY_NO_SSL`, `CENTRAL_NO_SSL`, `FRONT_NO_SSL` / `--no-ssl` | Desactivan HTTPS |
+| `CENTRAL_CA_CERT` | Ruta a `certs/central.crt` para que WM_W valide el certificado de API_Central |
+
+**Railway:** el proxy HTTP de Railway pone su propio TLS (certificado de Let's Encrypt) y habla
+HTTP con el contenedor, así que dentro de Railway los servicios arrancan en HTTP de forma
+automática (detectan `RAILWAY_ENVIRONMENT`). Para que se vea el certificado con el nombre del
+autor desde Railway, expón el servicio con un **TCP Proxy** de Railway, pon `REGISTRY_SSL=1`
+(o `CENTRAL_SSL=1` / `FRONT_SSL=1`) y añade el host del proxy a `CERT_EXTRA_HOSTS`.
+
+Las claves privadas (`certs/*.key`) no se suben al repositorio.
+
+## Clima (WM_W)
+
+```bash
+python WM_W.py https://127.0.0.1:3000 --api-key <OPENWEATHER_KEY> --cities-file config/cities.txt --web-port 5000
+```
+
+* Cada 4 s consulta OpenWeather (Current Weather Data, `units=metric`) una vez por ciudad distinta.
+  Si hay muchas ciudades espacia las consultas para no pasar de las 60 llamadas/min del plan FREE.
+* Alerta si la temperatura es < 0 °C o hay precipitación (Rain, Drizzle, Thunderstorm, Snow...).
+* Si OpenWeather falla (sin red, key inválida, ciudad inexistente, 429) **no se cancela ninguna alerta**:
+  se mantiene el último dato bueno y el error se ve en el panel `http://localhost:5000`.
+* Cambiar la ciudad de una WS sin reiniciar: menú `[1]`, panel web, o editar `config/cities.txt`
+  (se recarga sola al guardar; en Docker: `docker attach wm_w` para usar el menú).
+* Simular clima para probar: menú `[2]` o el panel web.

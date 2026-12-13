@@ -1,0 +1,49 @@
+# Despliegue 100% local (Docker Desktop) sin tocar Railway.
+# Añade Kafka y WM_Central en local; el resto de servicios vienen de docker-compose.yml.
+#
+#   docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up -d --build \
+#       kafka wm_central wm_registry wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02
+#
+# .env.local (no se sube a GitHub) lleva:
+#   KAFKA_BROKER=kafka:9092
+#   CENTRAL_WS_ADDR=wm_central:9000
+#   API_CENTRAL_URL=https://wm_central:3000
+#   REGISTRY_URL=https://wm_registry:9200
+#   OPENWEATHER_API_KEY=...
+services:
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: wm_kafka
+    networks: [wm_network]
+    ports: ["9094:9094"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 1
+
+  wm_central:
+    image: wm_app:latest
+    container_name: wm_central
+    command: python -u WM_Central.py 9000 ${KAFKA_BROKER} --web-port 3000
+    ports: ["3000:3000", "9000:9000"]
+    depends_on: [kafka, wm_registry]
+    volumes:
+      - ./certs:/app/certs
+      - ./logs:/app/logs
+    networks: [wm_network]
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONIOENCODING=utf-8
+      - REGISTRY_URL=${REGISTRY_URL}
+      - CERT_OWNER_NAME=${CERT_OWNER_NAME:-Sergio Cortes Netlennii}

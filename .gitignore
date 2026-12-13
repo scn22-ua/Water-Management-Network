@@ -1,9 +1,12 @@
+# Claves privadas: nunca se versionan (se generan al arrancar o vienen por variable de entorno)
+certs/*.key
+certs/*.pem
 __pycache__/
-*.py[cod]
-*$py.class
-*.db
-*.db-journal
-.vscode/
-.idea/
+*.pyc
 .env
-certs/
+
+# Credenciales locales de cada WS (token del Registry)
+ws_creds/
+# Auditoría generada en ejecución
+logs/
+.env.local

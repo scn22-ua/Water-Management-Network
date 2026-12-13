@@ -14,13 +14,19 @@ services:
       - ./certs:/app/certs
     networks: [wm_network]
     restart: unless-stopped
-    environment: [PYTHONUNBUFFERED=1, PYTHONIOENCODING=utf-8]
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONIOENCODING=utf-8
+      - CERT_OWNER_NAME=${CERT_OWNER_NAME:-Sergio Cortes Netlennii}
+      - CERT_EXTRA_HOSTS=${CERT_EXTRA_HOSTS:-}
 
   wm_w:
     image: wm_app:latest
     container_name: wm_w
-    command: python -u WM_W.py ${API_CENTRAL_URL} --web-port 5000
+    command: python -u WM_W.py ${API_CENTRAL_URL} --web-port 5000 --cities-file /app/config/cities.txt
     ports: ["5000:5000"]
+    volumes:
+      - ./config:/app/config
     networks: [wm_network]
     restart: unless-stopped
     stdin_open: true
@@ -38,10 +44,13 @@ services:
     image: wm_front:latest
     container_name: wm_front
     ports: ["8080:8080"]
+    volumes:
+      - ./certs:/app/certs
     networks: [wm_network]
     restart: unless-stopped
     environment:
       - PORT=8080
+      - CERT_OWNER_NAME=${CERT_OWNER_NAME:-Sergio Cortes Netlennii}
       - API_CENTRAL_URL=${API_CENTRAL_URL}
 
   # ═══════════════════════════════════════════════════════════════
@@ -52,9 +61,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_01
     command: python -u WM_WS_M.py 9101 ${CENTRAL_WS_ADDR} WS-01
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_01:
     image: wm_app:latest
@@ -75,9 +87,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_02
     command: python -u WM_WS_M.py 9102 ${CENTRAL_WS_ADDR} WS-02
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_02:
     image: wm_app:latest
@@ -98,9 +113,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_03
     command: python -u WM_WS_M.py 9103 ${CENTRAL_WS_ADDR} WS-03
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_03:
     image: wm_app:latest
@@ -121,9 +139,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_04
     command: python -u WM_WS_M.py 9104 ${CENTRAL_WS_ADDR} WS-04
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_04:
     image: wm_app:latest
@@ -144,9 +165,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_05
     command: python -u WM_WS_M.py 9105 ${CENTRAL_WS_ADDR} WS-05
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_05:
     image: wm_app:latest
@@ -167,9 +191,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_06
     command: python -u WM_WS_M.py 9106 ${CENTRAL_WS_ADDR} WS-06
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_06:
     image: wm_app:latest
@@ -190,9 +217,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_07
     command: python -u WM_WS_M.py 9107 ${CENTRAL_WS_ADDR} WS-07
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_07:
     image: wm_app:latest
@@ -213,9 +243,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_08
     command: python -u WM_WS_M.py 9108 ${CENTRAL_WS_ADDR} WS-08
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_08:
     image: wm_app:latest
@@ -236,9 +269,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_09
     command: python -u WM_WS_M.py 9109 ${CENTRAL_WS_ADDR} WS-09
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_09:
     image: wm_app:latest
@@ -259,9 +295,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_10
     command: python -u WM_WS_M.py 9110 ${CENTRAL_WS_ADDR} WS-10
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_10:
     image: wm_app:latest
@@ -282,9 +321,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_11
     command: python -u WM_WS_M.py 9111 ${CENTRAL_WS_ADDR} WS-11
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_11:
     image: wm_app:latest
@@ -305,9 +347,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_12
     command: python -u WM_WS_M.py 9112 ${CENTRAL_WS_ADDR} WS-12
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_12:
     image: wm_app:latest
@@ -328,9 +373,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_13
     command: python -u WM_WS_M.py 9113 ${CENTRAL_WS_ADDR} WS-13
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_13:
     image: wm_app:latest
@@ -351,9 +399,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_14
     command: python -u WM_WS_M.py 9114 ${CENTRAL_WS_ADDR} WS-14
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_14:
     image: wm_app:latest
@@ -374,9 +425,12 @@ services:
     image: wm_app:latest
     container_name: wm_ws_m_15
     command: python -u WM_WS_M.py 9115 ${CENTRAL_WS_ADDR} WS-15
+    volumes: ["./certs:/app/certs:ro", "./ws_creds:/app/ws_creds"]
+    stdin_open: true   # menú del Monitor: docker attach wm_ws_m_XX
+    tty: true
     networks: [wm_network]
     restart: unless-stopped
-    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}"]
+    environment: ["PYTHONUNBUFFERED=1", "PYTHONIOENCODING=utf-8", "REGISTRY_URL=${REGISTRY_URL}", "AUTO_REGISTER=${AUTO_REGISTER:-1}", "CENTRAL_PUBKEY_SHA256=${CENTRAL_PUBKEY_SHA256:-}"]
 
   wm_ws_e_15:
     image: wm_app:latest

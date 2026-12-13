@@ -86,7 +86,7 @@ def api_full_status():
     if _central_ref:
         with _central_ref.events_lock:
             recent_events = list(_central_ref.recent_events)
-            weather_events = [e for e in recent_events if e.get("status") in ("WEATHER_ALERT", "WEATHER_CLEAR")]
+            weather_events = [e for e in recent_events if e.get("status") in ("WEATHER_ALERT", "WEATHER_CLEAR", "CITY_CHANGE")]
 
     audit_logs = db.get_audit_logs(limit=40)
     watering_logs = db.get_recent_logs(limit=20)
@@ -132,7 +132,7 @@ def api_update_station_city(ws_id: str):
 
     db.add_audit_log("WM_W/API", request.remote_addr or "-", "CITY_CHANGE", f"Ciudad de {ws_id} actualizada a {city}")
     if _central_ref:
-        _central_ref.add_event(ws_id, "WM_W", "WEATHER_CLEAR", f"Ciudad de {ws_id} cambiada a {city}")
+        _central_ref.add_event(ws_id, "WM_W", "CITY_CHANGE", f"Ciudad de {ws_id} cambiada a {city}")
     return jsonify({"success": True, "ws_id": ws_id, "city": city}), 200
 
 

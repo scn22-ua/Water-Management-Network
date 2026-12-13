@@ -34,6 +34,8 @@ if sys.platform.startswith('win'):
 
 import common.protocol as protocol
 import common.crypto_utils as crypto_utils
+import common.registry_tls as registry_tls
+import json
 
 logging.basicConfig(
     level=logging.INFO,
@@ -63,6 +65,46 @@ class WateringStationMonitor:
         self.auth_token = None
         self.sym_key = None
         self.auto_register = os.environ.get("AUTO_REGISTER", "1") == "1"
+        # True tras una revocación de claves por la Central: no se re-autentica solo,
+        # hay que usar la opción [3] del menú (requisito del PDF).
+        self.keys_revoked = False
+        creds_dir = os.environ.get("WS_CREDS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ws_creds"))
+        self.creds_file = os.path.join(creds_dir, f"{self.ws_id}.json")
+        self._load_credentials()
+
+    # =========================================================================
+    # CREDENCIALES PERSISTIDAS (token del Registry; la clave simétrica NO se guarda)
+    # =========================================================================
+    def _load_credentials(self):
+        try:
+            with open(self.creds_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("ws_id") == self.ws_id and data.get("auth_token"):
+                self.auth_token = data["auth_token"]
+                self.location = data.get("location") or self.location
+                logger.info(f"Credenciales de {self.ws_id} cargadas de {self.creds_file}.")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(f"No se pudieron leer las credenciales guardadas: {e}")
+
+    def _save_credentials(self):
+        try:
+            os.makedirs(os.path.dirname(self.creds_file), exist_ok=True)
+            if self.auth_token:
+                with open(self.creds_file, "w", encoding="utf-8") as f:
+                    json.dump({"ws_id": self.ws_id, "location": self.location, "auth_token": self.auth_token}, f)
+                try:
+                    os.chmod(self.creds_file, 0o600)
+                except Exception:
+                    pass
+            elif os.path.exists(self.creds_file):
+                os.remove(self.creds_file)
+        except Exception as e:
+            logger.warning(f"No se pudieron guardar las credenciales: {e}")
+
+    def _registry_headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.auth_token}"} if self.auth_token else {}
 
     # =========================================================================
     # REGISTRO SEGURO POR HTTPS EN WM_Registry
@@ -76,25 +118,32 @@ class WateringStationMonitor:
             payload["city"] = city
         try:
             logger.info(f"Conectando por HTTPS a WM_Registry ({url})...")
-            resp = requests.put(url, json=payload, verify=False, timeout=8)
+            resp = requests.put(url, json=payload, headers=self._registry_headers(),
+                                verify=registry_tls.requests_verify(url), timeout=8)
             if resp.status_code in (200, 201):
                 data = resp.json()
                 self.auth_token = data.get("auth_token")
-                logger.info(f"Registro exitoso en WM_Registry. Token recibido para {self.ws_id}.")
+                self._save_credentials()
+                logger.info(f"Registro exitoso en WM_Registry (HTTPS verificado). Token recibido para {self.ws_id}.")
                 return True
             else:
                 logger.error(f"Error en WM_Registry ({resp.status_code}): {resp.text}")
                 return False
         except Exception as e:
-            logger.error(f"No se pudo conectar a WM_Registry ({url}): {e}")
+            if isinstance(e, requests.exceptions.SSLError):
+                logger.error(registry_tls.explain_ssl_error(url, e))
+            else:
+                logger.error(f"No se pudo conectar a WM_Registry ({url}): {e}")
             return False
 
     def unregister_from_registry(self) -> bool:
         url = f"{self.registry_url}/api/registry/stations/{self.ws_id}"
         try:
-            resp = requests.delete(url, verify=False, timeout=8)
+            resp = requests.delete(url, headers=self._registry_headers(),
+                                   verify=registry_tls.requests_verify(url), timeout=8)
             if resp.status_code == 200:
                 self.auth_token = None
+                self._save_credentials()
                 self.sym_key = None
                 self._close_central_socket()
                 self.send_key_to_engine(None)
@@ -103,7 +152,10 @@ class WateringStationMonitor:
             logger.warning(f"Baja fallida ({resp.status_code}): {resp.text}")
             return False
         except Exception as e:
-            logger.error(f"Error al dar de baja en WM_Registry: {e}")
+            if isinstance(e, requests.exceptions.SSLError):
+                logger.error(registry_tls.explain_ssl_error(url, e))
+            else:
+                logger.error(f"Error al dar de baja en WM_Registry: {e}")
             return False
 
     def _close_central_socket(self):
@@ -132,14 +184,40 @@ class WateringStationMonitor:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.connect((self.central_host, self.central_port))
 
-            auth_payload = f"AUTH{protocol.DELIMITER}{self.ws_id}{protocol.DELIMITER}{self.location}{protocol.DELIMITER}{self.auth_token}"
+            # 1. HELLO: recibir la clave pública RSA de la Central
+            hello = protocol.recv_frame(s, send_ack=True, timeout=10.0)
+            if not hello.startswith(f"HELLO{protocol.DELIMITER}"):
+                logger.error(f"Handshake inesperado de Central (se esperaba HELLO): {hello[:40]}")
+                s.close()
+                return False
+            central_pub_b64 = hello.split(protocol.DELIMITER, 1)[1].strip()
+            fingerprint = crypto_utils.public_key_fingerprint(central_pub_b64)
+            pinned = os.environ.get("CENTRAL_PUBKEY_SHA256", "").strip().lower().replace(":", "")
+            if pinned and pinned != fingerprint:
+                logger.error(f"Huella RSA de la Central NO coincide (posible MITM). Recibida {fingerprint}, esperada {pinned}.")
+                s.close()
+                return False
+            if not pinned:
+                logger.warning(f"Clave pública de la Central sin fijar (CENTRAL_PUBKEY_SHA256). Huella recibida: {fingerprint}")
+            central_pub = crypto_utils.public_key_from_b64(central_pub_b64)
+
+            # 2. Clave de sesión temporal cifrada con RSA-OAEP + credenciales cifradas con ella
+            session_key = crypto_utils.generate_symmetric_key()
+            enc_session = crypto_utils.rsa_encrypt_b64(central_pub, session_key.encode("utf-8"))
+            enc_creds = crypto_utils.encrypt_json({"location": self.location, "auth_token": self.auth_token}, session_key)
+            auth_payload = f"AUTH{protocol.DELIMITER}{self.ws_id}{protocol.DELIMITER}{enc_session}{protocol.DELIMITER}{enc_creds}"
             protocol.send_frame(s, auth_payload, wait_ack=True)
 
+            # 3. AUTH_OK#ws_id#AES_sesion(sym_key)
             resp = protocol.recv_frame(s, send_ack=True, timeout=10.0)
             if resp.startswith("AUTH_OK"):
                 parts = resp.split(protocol.DELIMITER)
-                if len(parts) >= 3:
-                    self.sym_key = parts[2].strip()
+                sym = crypto_utils.decrypt_text(parts[2].strip(), session_key, ttl=crypto_utils.MSG_TTL) if len(parts) >= 3 else None
+                if not sym:
+                    logger.error("No se pudo descifrar la clave simétrica recibida de la Central.")
+                    s.close()
+                    return False
+                self.sym_key = sym
                 with self.central_lock:
                     self.central_sock = s
                 logger.info(f"Autenticación exitosa en WM_Central. Clave simétrica asignada para {self.ws_id}.")
@@ -258,23 +336,42 @@ class WateringStationMonitor:
             logger.error(f"ALERTA CRÍTICA: Avería/Fuga detectada en {self.ws_id} ({reason})")
             self.send_to_central(f"FAULT{protocol.DELIMITER}{self.ws_id}{protocol.DELIMITER}LEAK")
 
+    def _on_keys_revoked(self):
+        logger.warning(f"WM_Central ha REVOCADO las claves de {self.ws_id}. Estación fuera de servicio. "
+                       f"Usa la opción [3] del menú para re-autenticarte y obtener claves nuevas.")
+        self.keys_revoked = True
+        self._close_central_socket()
+        self.sym_key = None
+        self.send_key_to_engine(None)
+
     def central_keepalive_loop(self):
         while self.running:
             if not self.central_sock:
-                self.connect_and_auth_central()
+                if not self.keys_revoked:
+                    self.connect_and_auth_central()
             else:
-                # Comprobar periódicamente si Central cerró el socket (p. ej. revocación de claves)
-                try:
-                    r, _, _ = select.select([self.central_sock], [], [], 0.2)
-                    if r:
-                        peek = self.central_sock.recv(1, socket.MSG_PEEK)
-                        if not peek:
-                            logger.warning("Conexión cerrada por WM_Central (posible revocación de claves).")
-                            self._close_central_socket()
-                            self.sym_key = None
-                            self.auth_token = None
-                            self.send_key_to_engine(None)
-                except Exception:
+                # Comprobar si la Central ha enviado algo (KEYS_REVOKED) o ha cerrado el socket
+                revoked = False
+                closed = False
+                with self.central_lock:
+                    sock = self.central_sock
+                    if sock:
+                        try:
+                            r, _, _ = select.select([sock], [], [], 0.2)
+                            if r:
+                                frame = protocol.recv_frame(sock, send_ack=False, timeout=1.0)
+                                if frame == "KEYS_REVOKED":
+                                    revoked = True
+                                elif frame == "":
+                                    closed = True
+                        except socket.timeout:
+                            pass
+                        except Exception:
+                            closed = True
+                if revoked:
+                    self._on_keys_revoked()
+                elif closed:
+                    logger.warning("Conexión cerrada por WM_Central. Se reintentará la autenticación.")
                     self._close_central_socket()
                     self.sym_key = None
                     self.send_key_to_engine(None)
@@ -307,12 +404,17 @@ class WateringStationMonitor:
                     self.unregister_from_registry()
                 elif choice == "3":
                     self._close_central_socket()
-                    self.connect_and_auth_central()
+                    self.keys_revoked = False
+                    if self.connect_and_auth_central():
+                        print(f"  -> {self.ws_id} autenticada. Nueva clave simétrica recibida.")
+                    else:
+                        print("  -> Autenticación fallida (si el token fue revocado, usa [1] para registrarte de nuevo).")
                 elif choice == "4":
                     print(f"\n[ESTADO {self.ws_id}]")
                     print(f"  * Registry URL : {self.registry_url}")
                     print(f"  * Token activo : {'SI' if self.auth_token else 'NO'}")
                     print(f"  * Clave sim.   : {'SI' if self.sym_key else 'NO'}")
+                    print(f"  * Revocada     : {'SI (usa [3])' if self.keys_revoked else 'NO'}")
                     print(f"  * Central conn : {'SI' if self.central_sock else 'NO'}")
                     print(f"  * Engine conn  : {'SI' if self.engine_sock else 'NO'}\n")
             except Exception:
@@ -321,7 +423,8 @@ class WateringStationMonitor:
     def run(self):
         # 1. Conectar/autenticar inicialmente (si AUTO_REGISTER=1)
         if self.auto_register:
-            self.register_in_registry()
+            if not self.auth_token:
+                self.register_in_registry()
             self.connect_and_auth_central()
 
         # 2. Hilo keepalive / reconexión con Central

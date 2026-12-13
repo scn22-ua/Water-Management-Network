@@ -8,6 +8,9 @@ datos meteorológicos, operarios (FO), historial de riegos y auditoría de segur
 import sqlite3
 import datetime
 import os
+import json
+import hmac
+import hashlib
 import threading
 from typing import List, Dict, Any, Optional
 
@@ -16,6 +19,34 @@ DB_FILE = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "water_management.db")
 )
 _lock = threading.Lock()
+
+# Fichero de auditoría estructurada (JSON Lines: un evento JSON por línea)
+AUDIT_FILE = os.environ.get(
+    "WM_AUDIT_FILE",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "audit.jsonl")
+)
+_audit_file_lock = threading.Lock()
+
+
+def hash_token(token: str) -> str:
+    """Huella SHA-256 del token de autenticación. En BD nunca se guarda el token en claro."""
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
+def token_matches(stored: Optional[str], token: Optional[str]) -> bool:
+    """Compara en tiempo constante el token recibido con la huella guardada en BD."""
+    if not stored or not token:
+        return False
+    if hmac.compare_digest(stored, hash_token(token)):
+        return True
+    # Compatibilidad con BD antiguas que guardaban el token en claro
+    return hmac.compare_digest(stored, token)
+
+
+def check_station_token(ws_id: str, token: Optional[str], db_path: Optional[str] = None) -> bool:
+    """True si la estación está registrada y el token coincide con su credencial."""
+    st = get_station(ws_id, db_path or DB_FILE)
+    return bool(st and st.get("registered") and token_matches(st.get("auth_token"), token))
 
 
 def get_connection(db_path: str = DB_FILE) -> sqlite3.Connection:
@@ -105,6 +136,8 @@ def init_db(db_path: str = DB_FILE):
                 details TEXT NOT NULL
             )
         ''')
+        _ensure_column(cursor, "audit_logs", "category", "TEXT NOT NULL DEFAULT 'OPERATION'")
+        _ensure_column(cursor, "audit_logs", "severity", "TEXT NOT NULL DEFAULT 'INFO'")
 
         # Cargar datos iniciales si no existen
         cursor.execute("SELECT COUNT(*) FROM watering_stations")
@@ -198,7 +231,7 @@ def register_station_registry(ws_id: str, location: str, auth_token: str, city: 
                 registered = 1,
                 auth_token = excluded.auth_token,
                 city = COALESCE(?, watering_stations.city)
-        ''', (ws_id, location, auth_token, target_city, city))
+        ''', (ws_id, location, hash_token(auth_token), target_city, city))
         conn.commit()
         conn.close()
 
@@ -257,10 +290,14 @@ def revoke_station_keys(ws_id: str, db_path: str = DB_FILE) -> bool:
 
 
 def update_station_status(ws_id: str, status: str, db_path: str = DB_FILE):
+    prev_status = None
     with _lock:
         conn = get_connection(db_path)
         cursor = conn.cursor()
         now = datetime.datetime.now().isoformat()
+        cursor.execute("SELECT status FROM watering_stations WHERE id = ?", (ws_id,))
+        row = cursor.fetchone()
+        prev_status = row[0] if row else None
         if status in ('AVAILABLE', 'OFFLINE', 'LEAK', 'OUT_OF_SERVICE'):
             cursor.execute('''
                 UPDATE watering_stations
@@ -275,6 +312,9 @@ def update_station_status(ws_id: str, status: str, db_path: str = DB_FILE):
             ''', (status, now, ws_id))
         conn.commit()
         conn.close()
+    # Auditoría del cambio de situación de la WS (solo si realmente cambia)
+    if prev_status is not None and prev_status != status:
+        add_audit_log(ws_id, "-", "WS_STATUS_CHANGE", f"{ws_id}: {prev_status} -> {status}", db_path)
 
 
 def update_station_telemetry(ws_id: str, flow: float, accumulated_vol: float, operator_id: Optional[str] = None, db_path: str = DB_FILE):
@@ -383,18 +423,61 @@ def get_recent_logs(limit: int = 20, db_path: str = DB_FILE) -> List[Dict[str, A
         return rows
 
 
+# Clasificación de acciones de auditoría por categoría y severidad
+_AUDIT_SECURITY = ("AUTH", "KEY", "REGISTRY", "MITM", "UNENCRYPTED", "DECRYPT", "REVOK", "PROTOCOL")
+_AUDIT_ERROR = ("FAIL", "ERROR", "MITM", "REJECTED", "DENIED", "LEAK")
+
+
+def _classify_action(action: str):
+    a = (action or "").upper()
+    category = "SECURITY" if any(k in a for k in _AUDIT_SECURITY) else "OPERATION"
+    if "WEATHER" in a or "CITY" in a:
+        category = "WEATHER"
+    severity = "WARNING" if any(k in a for k in _AUDIT_ERROR) else "INFO"
+    if "MITM" in a or "DECRYPT" in a:
+        severity = "CRITICAL"
+    return category, severity
+
+
+def _write_audit_file(event: dict):
+    """Añade el evento al fichero JSON Lines de auditoría (no rompe la ejecución si falla)."""
+    try:
+        with _audit_file_lock:
+            os.makedirs(os.path.dirname(os.path.abspath(AUDIT_FILE)), exist_ok=True)
+            with open(AUDIT_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def add_audit_log(actor: str, source_ip: str, action: str, details: str, db_path: str = DB_FILE):
-    """Registra un evento estructurado de seguridad u operación en la tabla audit_logs."""
+    """
+    Registra un evento estructurado de seguridad u operación:
+      - cuándo (timestamp), quién (actor) y desde dónde (source_ip),
+      - qué acción (action, con categoría y severidad) y sus parámetros (details).
+    Se guarda en la tabla audit_logs y en el fichero logs/audit.jsonl.
+    """
+    now = datetime.datetime.now()
+    ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    category, severity = _classify_action(action)
     with _lock:
         conn = get_connection(db_path)
         cursor = conn.cursor()
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cursor.execute('''
-            INSERT INTO audit_logs (timestamp, actor, source_ip, action, details)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (ts, actor, source_ip or "-", action, details))
+            INSERT INTO audit_logs (timestamp, actor, source_ip, action, details, category, severity)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ''', (ts, actor or "UNKNOWN", source_ip or "-", action, details, category, severity))
         conn.commit()
         conn.close()
+    _write_audit_file({
+        "timestamp": now.isoformat(timespec="seconds"),
+        "actor": actor or "UNKNOWN",
+        "source_ip": source_ip or "-",
+        "action": action,
+        "category": category,
+        "severity": severity,
+        "details": details,
+    })
 
 
 def get_audit_logs(limit: int = 50, db_path: str = DB_FILE) -> List[Dict[str, Any]]:

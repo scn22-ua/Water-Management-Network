@@ -87,6 +87,33 @@ def safe_json_deserializer(m: bytes) -> Any:
         except Exception:
             return m
 
+def kafka_security_kwargs() -> Dict[str, Any]:
+    """
+    Seguridad opcional de Kafka (valorada en el PDF): cifrado SSL/TLS y autenticación SASL.
+    Se activa por variables de entorno, así el mismo código sirve con o sin broker seguro:
+      KAFKA_SECURITY_PROTOCOL = PLAINTEXT | SSL | SASL_PLAINTEXT | SASL_SSL
+      KAFKA_SASL_MECHANISM    = PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
+      KAFKA_SASL_USERNAME / KAFKA_SASL_PASSWORD
+      KAFKA_SSL_CAFILE        = ruta al certificado de la CA del broker (opcional)
+    La autorización (ACL) se configura en el broker para cada usuario SASL.
+    """
+    protocol = os.environ.get("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").strip().upper()
+    kwargs: Dict[str, Any] = {}
+    if protocol == "PLAINTEXT":
+        return kwargs
+    kwargs["security_protocol"] = protocol
+    if protocol in ("SSL", "SASL_SSL"):
+        cafile = os.environ.get("KAFKA_SSL_CAFILE", "").strip()
+        if cafile:
+            kwargs["ssl_cafile"] = cafile
+        kwargs["ssl_check_hostname"] = os.environ.get("KAFKA_SSL_CHECK_HOSTNAME", "1") == "1"
+    if protocol.startswith("SASL"):
+        kwargs["sasl_mechanism"] = os.environ.get("KAFKA_SASL_MECHANISM", "PLAIN").strip().upper()
+        kwargs["sasl_plain_username"] = os.environ.get("KAFKA_SASL_USERNAME", "")
+        kwargs["sasl_plain_password"] = os.environ.get("KAFKA_SASL_PASSWORD", "")
+    return kwargs
+
+
 def create_producer(bootstrap_servers: Optional[Union[str, List[str]]] = None) -> KafkaProducer:
     """
     Crea un productor de Kafka optimizado para baja latencia en tiempo real.
@@ -100,6 +127,7 @@ def create_producer(bootstrap_servers: Optional[Union[str, List[str]]] = None) -
         linger_ms=5,
         retries=5,
         acks=1,
+        **kafka_security_kwargs(),
     )
 
 def create_consumer(
@@ -121,5 +149,6 @@ def create_consumer(
     }
     if group_id:
         consumer_kwargs["group_id"] = group_id
+    consumer_kwargs.update(kafka_security_kwargs())
 
     return KafkaConsumer(topic, **consumer_kwargs)

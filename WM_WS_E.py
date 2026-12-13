@@ -268,11 +268,16 @@ class WateringStationEngine:
                             target_ws = data.get("ws_id")
                             # Procesar si es para esta estación o para todas
                             if target_ws in (self.ws_id, "ALL"):
+                                if not data.get("encrypted"):
+                                    # Todas las órdenes de la Central deben venir cifradas
+                                    logger.warning(f"Orden Kafka en claro rechazada en {self.ws_id}.")
+                                    self.add_event("SEGURIDAD", "Orden Kafka sin cifrar rechazada.")
+                                    continue
                                 if data.get("encrypted"):
                                     if not self.sym_key:
                                         logger.warning(f"Orden cifrada ignorada en {self.ws_id}: sin clave simétrica.")
                                         continue
-                                    decrypted = crypto_utils.decrypt_json(data.get("payload", ""), self.sym_key)
+                                    decrypted = crypto_utils.decrypt_json(data.get("payload", ""), self.sym_key, ttl=crypto_utils.MSG_TTL)
                                     if decrypted is None:
                                         logger.error(f"Error al descifrar orden Kafka en {self.ws_id} (posible MITM o clave revocada).")
                                         self.add_event("SEGURIDAD", "Orden Kafka rechazada: fallo de descifrado.")
@@ -363,13 +368,13 @@ class WateringStationEngine:
                 "remaining": max(0, duration_sec - elapsed),
                 "timestamp": datetime.datetime.now().isoformat()
             }
-            if self.producer:
+            if self.producer and self.sym_key:
                 try:
                     wire_telem = {
                         "ws_id": self.ws_id,
                         "encrypted": True,
                         "payload": crypto_utils.encrypt_json(telemetry, self.sym_key)
-                    } if self.sym_key else telemetry
+                    }
                     self.producer.send(kconfig.TOPIC_TELEMETRY, wire_telem)
                     self.producer.flush()
                 except Exception as e:
@@ -403,13 +408,15 @@ class WateringStationEngine:
             "start_time": self.start_time.isoformat() if self.start_time else None,
             "timestamp": datetime.datetime.now().isoformat()
         }
-        if self.producer:
+        if self.producer and not self.sym_key:
+            logger.warning(f"Fin de riego de {self.ws_id} no notificado: sin clave simétrica (no se envía en claro).")
+        if self.producer and self.sym_key:
             try:
                 wire_final = {
                     "ws_id": self.ws_id,
                     "encrypted": True,
                     "payload": crypto_utils.encrypt_json(final_payload, self.sym_key)
-                } if self.sym_key else final_payload
+                }
                 self.producer.send(kconfig.TOPIC_TELEMETRY, wire_final)
                 self.producer.flush()
             except Exception as e:
