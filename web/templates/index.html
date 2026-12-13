@@ -200,10 +200,23 @@
         function enviarAccion(ws_id, accion, extra) {
             var payload={ws_id:ws_id,action:accion};
             if(extra){for(var k in extra){payload[k]=extra[k];}}
-            fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
-            .then(function(res){return res.json();})
-            .then(function(res){if(!res.success){alert('Aviso: '+res.error);} cargarDatos();})
-            .catch(function(err){alert('Error de conexion: '+err);});
+            var enviar=function(reintento){
+                var cab={'Content-Type':'application/json'};
+                var k=localStorage.getItem('wmApiKey')||'';
+                if(k){cab['X-API-Key']=k;}
+                fetch('/api/action',{method:'POST',headers:cab,body:JSON.stringify(payload)})
+                .then(function(r){
+                    if(r.status===401 && !reintento){
+                        var nueva=prompt('Clave de API de la Central (CENTRAL_API_KEY):',k);
+                        if(nueva!==null){localStorage.setItem('wmApiKey',nueva.trim()); enviar(true);}
+                        return null;
+                    }
+                    return r.json();
+                })
+                .then(function(res){if(!res){return;} if(!res.success){alert('Aviso: '+res.error);} cargarDatos();})
+                .catch(function(err){alert('Error de conexion: '+err);});
+            };
+            enviar(false);
         }
         function abrirModal(ws_id) {
             document.getElementById('modalWsId').value=ws_id;

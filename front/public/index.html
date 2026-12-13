@@ -142,7 +142,37 @@
             if (erroresFront.length > 30) erroresFront.pop();
         }
 
-        async function fetchJson(url, opts) {
+        // Clave de API para las acciones que modifican el sistema (cabecera X-API-Key).
+        // Se pide una sola vez y se guarda en este navegador.
+        function claveApi(pedir) {
+            let k = localStorage.getItem('wmApiKey') || '';
+            if (pedir || !k) {
+                const nueva = prompt('Clave de API de la Central (CENTRAL_API_KEY) para ejecutar acciones:', k);
+                if (nueva === null) return '';
+                k = nueva.trim();
+                localStorage.setItem('wmApiKey', k);
+            }
+            return k;
+        }
+
+        async function fetchJson(url, opts, reintento) {
+            opts = Object.assign({}, opts || {});
+            const metodo = (opts.method || 'GET').toUpperCase();
+            if (metodo !== 'GET') {
+                const k = localStorage.getItem('wmApiKey') || '';
+                if (k) opts.headers = Object.assign({}, opts.headers || {}, { 'X-API-Key': k });
+            }
+            try {
+                return await fetchJsonBase(url, opts);
+            } catch (e) {
+                if (metodo !== 'GET' && !reintento && /HTTP 401/.test(e.message) && claveApi(true)) {
+                    return fetchJson(url, opts, true);
+                }
+                throw e;
+            }
+        }
+
+        async function fetchJsonBase(url, opts) {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
             try {

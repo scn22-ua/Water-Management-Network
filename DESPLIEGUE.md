@@ -64,6 +64,9 @@ Cada evento se guarda en la tabla `audit_logs` y en `logs/audit.jsonl` (un JSON 
 `timestamp`, `actor` (quién), `source_ip` (desde dónde: IP de la WS o del operario), `action` (qué), `category` (SECURITY / OPERATION / WEATHER), `severity` (INFO / WARNING / CRITICAL) y `details` (parámetros).
 Se registran: autenticaciones correctas y fallidas, altas/bajas/renovaciones en el Registry, revocaciones, tramas sin cifrar o que no se pueden descifrar (posible MITM), fugas, cambios de estado de cada WS, bloqueos, alertas de clima y errores. Se consulta en `GET /api/central/audit`.
 
+### API_Central protegida
+Las consultas GET son públicas (el Front es una página pública). Las rutas que modifican el sistema (acciones sobre una WS, revocar claves, cambiar ciudad y alertas de WM_W) exigen la cabecera `X-API-Key` con el valor de `CENTRAL_API_KEY`; si falta o es incorrecta se responde 401 y se audita `API_AUTH_FAILED` con la IP. Las entradas no numéricas (`duration`, `limit`) devuelven 400.
+
 ### Kafka (opcional, valorado)
 `common/kafka_config.py` admite SSL/TLS y SASL por variables de entorno (`KAFKA_SECURITY_PROTOCOL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `KAFKA_SSL_CAFILE`). Con el broker actual de Railway (sin SASL) no hace falta tocar nada. Si se activa, hay que añadir esas variables a cada servicio en `docker-compose.yml` y en Railway; las ACL se definen en el broker por usuario.
 

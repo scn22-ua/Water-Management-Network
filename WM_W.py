@@ -326,6 +326,11 @@ class WeatherControlOffice:
             self.messages.appendleft({"t": datetime.datetime.now().strftime("%H:%M:%S"), "msg": msg})
 
     def _central(self, method: str, path: str, **kwargs):
+        api_key = os.environ.get("CENTRAL_API_KEY", "").strip()
+        if api_key:
+            headers = dict(kwargs.pop("headers", None) or {})
+            headers["X-API-Key"] = api_key
+            kwargs["headers"] = headers
         return self.http.request(
             method, f"{self.api_central_url}{path}",
             timeout=HTTP_TIMEOUT_S, verify=CENTRAL_VERIFY, **kwargs

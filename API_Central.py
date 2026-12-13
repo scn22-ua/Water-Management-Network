@@ -11,6 +11,7 @@ import datetime
 import logging
 from flask import Blueprint, jsonify, request
 import database.db as db
+from common.api_auth import require_api_key, int_arg
 
 logger = logging.getLogger("API_Central")
 
@@ -118,6 +119,7 @@ def api_get_station(ws_id: str):
 
 
 @api_central_bp.route("/stations/<ws_id>/city", methods=["PUT"])
+@require_api_key
 def api_update_station_city(ws_id: str):
     """Permite cambiar la ciudad de una estación en tiempo real sin reiniciar."""
     ws_id = ws_id.strip().upper()
@@ -137,6 +139,7 @@ def api_update_station_city(ws_id: str):
 
 
 @api_central_bp.route("/stations/<ws_id>/actions", methods=["POST"])
+@require_api_key
 def api_station_action(ws_id: str):
     if not _central_ref:
         return jsonify({"success": False, "error": "WM_Central no enlazado"}), 503
@@ -148,7 +151,9 @@ def api_station_action(ws_id: str):
 
     data = request.get_json(silent=True) or {}
     action = (data.get("action") or "").strip().upper()
-    duration = int(data.get("duration", 15))
+    duration = int_arg(data.get("duration"), 15)
+    if duration is None:
+        return jsonify({"success": False, "error": "duration debe ser un número entero de segundos"}), 400
     client_ip = request.remote_addr or "-"
 
     if action == "START":
@@ -169,6 +174,7 @@ def api_station_action(ws_id: str):
 
 
 @api_central_bp.route("/stations/<ws_id>/keys", methods=["DELETE"])
+@require_api_key
 def api_revoke_keys(ws_id: str):
     """
     Revoca/restaura las claves de una WS específica ante una supuesta vulnerabilidad.
@@ -222,6 +228,7 @@ def api_get_waterings():
 
 
 @api_central_bp.route("/weather/alerts", methods=["POST"])
+@require_api_key
 def api_weather_alert():
     """
     Consumido por WM_W para reportar clima (favorable o alerta).
@@ -251,6 +258,7 @@ def api_weather_alert():
 
 
 @api_central_bp.route("/weather/alerts/<ws_id>", methods=["DELETE"])
+@require_api_key
 def api_weather_clear(ws_id: str):
     """Consumido por WM_W para cancelar una alerta meteorológica y restaurar la WS."""
     ws_id = ws_id.strip().upper()
@@ -274,5 +282,7 @@ def api_weather_clear(ws_id: str):
 
 @api_central_bp.route("/audit", methods=["GET"])
 def api_audit():
-    limit = int(request.args.get("limit", 50))
+    limit = int_arg(request.args.get("limit"), 50, maximum=1000)
+    if limit is None:
+        return jsonify({"error": "limit debe ser un número entero"}), 400
     return jsonify({"audit_logs": db.get_audit_logs(limit=limit)}), 200

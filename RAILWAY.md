@@ -40,6 +40,7 @@ En el servicio wmcentral (repo scn22-ua/Water-Management-Network, Dockerfile de 
    WM_DB_PATH=/app/data/water_management.db
    WM_AUDIT_FILE=/app/data/audit.jsonl
    CENTRAL_SSL=0
+   CENTRAL_API_KEY=<inventa una cadena larga aleatoria: protege las acciones de API_Central>
 3. Añade un volumen persistente montado en /app/data.
 4. El dominio público HTTP debe apuntar al puerto de la variable PORT (la Central sirve el panel y API_Central en PORT).
 5. Asegúrate de que hay un TCP Proxy apuntando al puerto interno 9000 (sockets de los Monitores) y dime el host:puerto público que te asigna.
@@ -105,6 +106,7 @@ API_CENTRAL_URL=https://wmcentral-production.up.railway.app
 REGISTRY_URL=https://<registry>.up.railway.app
 CENTRAL_PUBKEY_SHA256=<la huella del paso 0>
 OPENWEATHER_API_KEY=<tu api key>
+CENTRAL_API_KEY=<la misma que pusiste en wmcentral>
 AUTO_REGISTER=1
 ```
 
@@ -122,11 +124,13 @@ docker compose up -d wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02 wm_ws_m_03 wm_w
 Menú de un Monitor (alta, baja, re-autenticación tras revocar claves): `docker attach wm_ws_m_01` y salir con `Ctrl+P`, `Ctrl+Q`.
 Menú de WM_W (cambiar ciudades en caliente): `docker attach wm_w`.
 
+Las consultas (GET) de API_Central son públicas. Las acciones (bloquear, activar, regar, revocar claves, cambiar ciudad, alertas de clima) piden la cabecera `X-API-Key`: WM_W la envía sola, y el Front y el panel de la Central la piden la primera vez que pulsas una acción y la guardan en el navegador.
+
 ## Qué enseñar en la corrección
 
 1. Front y panel de Railway con las WS DISPONIBLE (registradas en el Registry, autenticadas, con clave).
 2. Parar un Monitor → la WS pasa a DESCONECTADA.
 3. Revocar claves desde el panel → FUERA DE SERVICIO; en el Monitor, opción [3] → vuelve con clave nueva.
-4. Cambiar la ciudad de una WS a una con lluvia o helada en WM_W → alerta, la WS para (si regaba, termina antes) y se restaura al volver el buen tiempo.
+4. Cambiar la ciudad de una WS a una con lluvia o helada en WM_W → alerta: si la WS está libre pasa a FUERA DE SERVICIO al momento; si está regando, el riego termina con normalidad (no se corta) y después pasa a FUERA DE SERVICIO, como pide el PDF. Se restaura al volver el buen tiempo.
 5. Riego desde un operario del PC 1 a una WS del PC 2.
 6. Auditoría en el panel o en `/api/central/audit`, con la IP de cada PC.

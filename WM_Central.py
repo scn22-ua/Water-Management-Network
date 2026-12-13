@@ -42,6 +42,7 @@ import common.crypto_utils as crypto_utils
 import common.registry_tls as registry_tls
 import database.db as db
 from API_Central import api_central_bp, bind_central
+from common.api_auth import require_api_key, int_arg
 
 logging.basicConfig(
     level=logging.INFO,
@@ -786,13 +787,16 @@ def api_status():
 
 
 @app.route('/api/action', methods=['POST'])
+@require_api_key
 def api_action():
     if not central_instance:
         return jsonify({"success": False, "error": "Central no lista"}), 500
     data = request.json or {}
     action = data.get("action")
     ws_id = data.get("ws_id")
-    duration = int(data.get("duration", 15))
+    duration = int_arg(data.get("duration"), 15)
+    if duration is None:
+        return jsonify({"success": False, "error": "duration debe ser un número entero de segundos"}), 400
     client_ip = request.remote_addr or "-"
 
     if not ws_id:

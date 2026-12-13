@@ -17,7 +17,7 @@ env_base = dict(os.environ, PYTHONUNBUFFERED="1")
 
 reg_env = dict(env_base, WM_DB_PATH=os.path.join(ROOT, "reg.db"), WM_AUDIT_FILE=os.path.join(ROOT, "logs/reg_audit.jsonl"))
 cen_env = dict(env_base, WM_DB_PATH=os.path.join(ROOT, "cen.db"), WM_AUDIT_FILE=os.path.join(ROOT, "logs/cen_audit.jsonl"),
-               REGISTRY_URL="https://localhost:9200", CENTRAL_SSL="0")
+               REGISTRY_URL="https://localhost:9200", CENTRAL_SSL="0", CENTRAL_API_KEY="")
 procs = []
 def start(args, env, log):
     p = subprocess.Popen([PY, "-u"] + args, env=env, stdout=open(log, "w"), stderr=subprocess.STDOUT, cwd=ROOT)
