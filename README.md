@@ -7,7 +7,8 @@ Práctica de Sistemas Distribuidos (26/27).
 ## Arranque rápido (descargando el ZIP de GitHub)
 
 Solo hace falta **Docker Desktop** abierto. Todo corre en local: Kafka, WM_Central + API_Central,
-WM_Registry, Front, WM_W (clima), las estaciones WS-01 y WS-02 y el operario FO-01.
+WM_Registry, Front, WM_W (clima), 3 estaciones (WS-01 a WS-03, cada una con su Engine y su Monitor)
+y 3 operarios (FO-01 a FO-03).
 
 1. Descomprime el ZIP y entra en la carpeta.
 2. Ejecuta `iniciar_local.bat` (Windows, doble clic) o `./iniciar_local.sh` (Linux/Mac).
@@ -22,8 +23,8 @@ WM_Registry, Front, WM_W (clima), las estaciones WS-01 y WS-02 y el operario FO-
 | API_Central (contenedor `wm_api_central`) | https://localhost:3100/api/central/health |
 | WM_Registry | https://localhost:9200/api/registry/stations |
 | Clima (WM_W) | http://localhost:5000 |
-| Estación WS-01 / WS-02 | http://localhost:3001 / http://localhost:3002 |
-| Operario FO-01 | http://localhost:4001 |
+| Estaciones WS-01 / WS-02 / WS-03 | http://localhost:3001 / http://localhost:3002 / http://localhost:3003 |
+| Operarios FO-01 / FO-02 / FO-03 | http://localhost:4001 / http://localhost:4002 / http://localhost:4003 |
 
 Los certificados HTTPS (a nombre de Sergio Cortes Netlennii), las claves RSA de la Central y las
 credenciales de cada estación (`ws_creds/`) **se generan solos al arrancar**; no se suben a GitHub.
@@ -31,7 +32,7 @@ El navegador avisará del certificado autofirmado la primera vez: "Avanzado → 
 
 Menús interactivos: `docker attach wm_ws_m_01`, `docker attach wm_fo_01`, `docker attach wm_w`
 (salir sin pararlo: `Ctrl+P` y `Ctrl+Q`). Más estaciones: añade sus servicios al final del comando
-del script (p. ej. `iniciar_local.bat wm_ws_m_03 wm_ws_e_03`).
+del script (p. ej. `iniciar_local.bat wm_ws_m_04 wm_ws_e_04`).
 Parar todo: `docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml down`.
 
 Para el despliegue distribuido con Railway (Kafka, Central, Registry y Front en la nube) copia

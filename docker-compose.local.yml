@@ -2,7 +2,8 @@
 # Añade Kafka y WM_Central en local; el resto de servicios vienen de docker-compose.yml.
 #
 #   docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up -d --build \
-#       kafka wm_central wm_api_central wm_registry wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02
+#       kafka wm_central wm_api_central wm_registry wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02 \
+#       wm_ws_m_03 wm_ws_e_03 wm_fo_01 wm_fo_02 wm_fo_03
 #
 # .env.local (no se sube a GitHub) lleva:
 #   KAFKA_BROKER=kafka:9092
@@ -10,7 +11,19 @@
 #   API_CENTRAL_URL=https://wm_api_central:3100
 #   REGISTRY_URL=https://wm_registry:9200
 #   OPENWEATHER_API_KEY=...
+
+# Tokens de las estaciones en local: van en un volumen propio, separados de ./ws_creds
+# (que guarda los de Railway). Si se mezclan, el Registry rechaza la estación con un 409.
+x-ws-creds-local: &ws_creds_local
+  volumes: ["ws_creds_local:/app/ws_creds"]
+
 services:
+  wm_registry:
+    environment:
+      - WM_DB_PATH=/app/data/registry.db   # BD propia del Registry local
+    volumes:
+      - registry_data:/app/data
+
   kafka:
     image: apache/kafka:3.8.0
     container_name: wm_kafka
@@ -76,5 +89,23 @@ services:
     environment:
       - API_CENTRAL_URL=https://wm_api_central:3100
 
+  wm_ws_m_01: *ws_creds_local
+  wm_ws_m_02: *ws_creds_local
+  wm_ws_m_03: *ws_creds_local
+  wm_ws_m_04: *ws_creds_local
+  wm_ws_m_05: *ws_creds_local
+  wm_ws_m_06: *ws_creds_local
+  wm_ws_m_07: *ws_creds_local
+  wm_ws_m_08: *ws_creds_local
+  wm_ws_m_09: *ws_creds_local
+  wm_ws_m_10: *ws_creds_local
+  wm_ws_m_11: *ws_creds_local
+  wm_ws_m_12: *ws_creds_local
+  wm_ws_m_13: *ws_creds_local
+  wm_ws_m_14: *ws_creds_local
+  wm_ws_m_15: *ws_creds_local
+
 volumes:
   central_data:
+  registry_data:
+  ws_creds_local:
