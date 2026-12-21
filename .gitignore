@@ -13,3 +13,10 @@ logs/
 
 # Base de datos SQLite generada en ejecución
 database/*.db
+postman/*LOCAL_con_clave*
+
+# Espacio de trabajo local de Postman (puede contener la clave)
+.postman/
+postman/collections/
+postman/environments/
+postman/globals/
