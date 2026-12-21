@@ -4,13 +4,11 @@ Peticiones para WM_Registry, API_Central, WM_W (clima), el Front y los paneles d
 
 ## Importar en Postman
 
-1. Postman > **Import** > arrastra `WaterManagement.postman_collection.json` y `WM_Local.postman_environment.json`.
-2. Arriba a la derecha elige el entorno **WM Local (Docker)**.
-3. En el entorno rellena `api_key` con el valor de `CENTRAL_API_KEY` de tu `.env.local` (y `admin_token` si usas `REGISTRY_ADMIN_TOKEN`).
-4. Los certificados son autofirmados: en *Settings > General* desactiva **SSL certificate verification** (la colección ya lleva `strictSSL: false`).
-5. Ejecuta la colección entera con **Run collection**.
+Opción rápida (sin entorno): importa `WaterManagement_LOCAL_con_clave.postman_collection.json`, que se genera en local con tu `CENTRAL_API_KEY` y no se sube a GitHub. Las URLs de localhost ya van dentro de la colección, así que basta con dejar el entorno en "No Environment" y pulsar **Run**.
 
-Para probar contra Railway, duplica el entorno y cambia las URLs por los dominios públicos.
+Opción con entorno: importa `WaterManagement.postman_collection.json` y `WM_Local.postman_environment.json`, elige **WM Local (Docker)** arriba a la derecha y pon tu clave en `api_key`.
+
+Los certificados son autofirmados: en *Settings > General* desactiva **SSL certificate verification**.
 
 ## Variables
 

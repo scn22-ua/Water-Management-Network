@@ -860,6 +860,46 @@
   ],
   "variable": [
     {
+      "key": "central_url",
+      "value": "https://localhost:3000"
+    },
+    {
+      "key": "registry_url",
+      "value": "https://localhost:9200"
+    },
+    {
+      "key": "weather_url",
+      "value": "http://localhost:5000"
+    },
+    {
+      "key": "front_url",
+      "value": "https://localhost:8080"
+    },
+    {
+      "key": "ws_e_url",
+      "value": "http://localhost:3001"
+    },
+    {
+      "key": "test_ws",
+      "value": "WS-99"
+    },
+    {
+      "key": "revoke_ws",
+      "value": "WS-02"
+    },
+    {
+      "key": "run_destructive",
+      "value": "0"
+    },
+    {
+      "key": "api_key",
+      "value": ""
+    },
+    {
+      "key": "admin_token",
+      "value": ""
+    },
+    {
       "key": "ws_token",
       "value": ""
     }

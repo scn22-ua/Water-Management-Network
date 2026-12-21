@@ -10,3 +10,5 @@ ws_creds/
 # Auditoría generada en ejecución
 logs/
 .env.local
+
+postman/*LOCAL_con_clave*
