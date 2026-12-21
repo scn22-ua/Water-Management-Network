@@ -1,0 +1,12 @@
+# No meter secretos ni datos de ejecución en las imágenes (en local se montan como volúmenes)
+.git
+.env
+.env.local
+ws_creds/
+logs/
+certs/*.key
+certs/*.pem
+database/*.db
+**/__pycache__
+*.pyc
+*.docx

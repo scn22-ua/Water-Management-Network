@@ -10,3 +10,6 @@ ws_creds/
 # Auditoría generada en ejecución
 logs/
 .env.local
+
+# Base de datos SQLite generada en ejecución
+database/*.db
