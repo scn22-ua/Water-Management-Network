@@ -18,7 +18,8 @@ WM_Registry, Front, WM_W (clima), las estaciones WS-01 y WS-02 y el operario FO-
 | Servicio | URL |
 |---|---|
 | Front (monitorización pública) | https://localhost:8080 |
-| Central (panel + API_Central) | https://localhost:3000 |
+| Central (panel) | https://localhost:3000 |
+| API_Central (contenedor `wm_api_central`) | https://localhost:3100/api/central/health |
 | WM_Registry | https://localhost:9200/api/registry/stations |
 | Clima (WM_W) | http://localhost:5000 |
 | Estación WS-01 / WS-02 | http://localhost:3001 / http://localhost:3002 |

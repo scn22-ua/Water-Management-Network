@@ -5,13 +5,23 @@ Expone recursos REST (GET, POST, PUT, DELETE) para:
   - Front público (estado de estaciones, registro, tokens, operarios, riegos, auditoría)
   - WM_W (notificación y cancelación de alertas meteorológicas y consulta de ciudades)
   - Gestión de claves simétricas (revocación/restauración ante vulnerabilidades)
+
+Dos formas de ejecutarla:
+  1. Integrada en WM_Central (blueprint de Flask), como en Railway.
+  2. Como proceso independiente, que se puede parar y arrancar sin afectar al riego:
+         python API_Central.py [--port 3100] [--central https://wm_central:3000]
+     Reenvía cada petición a WM_Central. Si WM_Central está caída sigue respondiendo:
+     devuelve el último estado conocido (central_online = false) o un error 503 claro.
 """
+
+import os
+import sys
 
 import datetime
 import logging
 from flask import Blueprint, jsonify, request
 import database.db as db
-from common.api_auth import require_api_key, int_arg
+from common.api_auth import require_api_key, int_arg, client_ip as caller_ip
 
 logger = logging.getLogger("API_Central")
 
@@ -99,6 +109,8 @@ def api_full_status():
         "weather_logs": weather_events,
         "audit_logs": audit_logs,
         "watering_logs": watering_logs,
+        "services": _central_ref.services_status() if _central_ref else {},
+        "central_online": True,
         "timestamp": datetime.datetime.now().isoformat()
     }), 200
 
@@ -132,7 +144,7 @@ def api_update_station_city(ws_id: str):
     if not ok:
         return jsonify({"error": f"Estación {ws_id} no encontrada"}), 404
 
-    db.add_audit_log("WM_W/API", request.remote_addr or "-", "CITY_CHANGE", f"Ciudad de {ws_id} actualizada a {city}")
+    db.add_audit_log("WM_W/API", caller_ip(), "CITY_CHANGE", f"Ciudad de {ws_id} actualizada a {city}")
     if _central_ref:
         _central_ref.add_event(ws_id, "WM_W", "CITY_CHANGE", f"Ciudad de {ws_id} cambiada a {city}")
     return jsonify({"success": True, "ws_id": ws_id, "city": city}), 200
@@ -154,7 +166,7 @@ def api_station_action(ws_id: str):
     duration = int_arg(data.get("duration"), 15)
     if duration is None:
         return jsonify({"success": False, "error": "duration debe ser un número entero de segundos"}), 400
-    client_ip = request.remote_addr or "-"
+    client_ip = caller_ip()
 
     if action == "START":
         _central_ref.central_start_watering(ws_id, duration)
@@ -184,7 +196,7 @@ def api_revoke_keys(ws_id: str):
         return jsonify({"success": False, "error": "WM_Central no enlazado"}), 503
 
     ws_id = ws_id.strip().upper()
-    ok = _central_ref.revoke_ws_keys(ws_id, source_ip=request.remote_addr or "-")
+    ok = _central_ref.revoke_ws_keys(ws_id, source_ip=caller_ip())
     if not ok:
         return jsonify({"success": False, "error": f"Estación {ws_id} no encontrada"}), 404
     return jsonify({
@@ -248,13 +260,23 @@ def api_weather_alert():
     if not s:
         return jsonify({"error": f"Estación {ws_id} no encontrada"}), 404
 
-    client_ip = request.remote_addr or "-"
+    client_ip = caller_ip()
     if _central_ref:
         _central_ref.handle_weather_update(ws_id, city, temp_c, condition, is_alert, reason, client_ip)
     else:
         db.update_station_weather(ws_id, city, temp_c, condition, is_alert)
 
     return jsonify({"success": True, "ws_id": ws_id, "alert": is_alert}), 200
+
+
+@api_central_bp.route("/weather/status", methods=["PUT"])
+@require_api_key
+def api_weather_status():
+    """Latido de WM_W en cada ciclo. Body JSON: {"openweather_ok": true}"""
+    data = request.get_json(silent=True) or {}
+    if _central_ref:
+        _central_ref.weather_heartbeat(data.get("openweather_ok"))
+    return jsonify({"success": True}), 200
 
 
 @api_central_bp.route("/weather/alerts/<ws_id>", methods=["DELETE"])
@@ -270,7 +292,7 @@ def api_weather_clear(ws_id: str):
     city = (data.get("city") or s.get("city") or "Alicante").strip()
     temp_c = data.get("temp_c", s.get("weather_temp"))
     condition = (data.get("condition") or "Clear").strip()
-    client_ip = request.remote_addr or "-"
+    client_ip = caller_ip()
 
     if _central_ref:
         _central_ref.handle_weather_update(ws_id, city, temp_c, condition, False, "Clima favorable", client_ip)
@@ -286,3 +308,108 @@ def api_audit():
     if limit is None:
         return jsonify({"error": "limit debe ser un número entero"}), 400
     return jsonify({"audit_logs": db.get_audit_logs(limit=limit)}), 200
+
+
+# =============================================================================
+# API_Central COMO PROCESO INDEPENDIENTE
+# =============================================================================
+def create_gateway(central_url: str):
+    import requests
+    import urllib3
+    from flask import Flask, Response
+    from flask_cors import CORS
+
+    central_url = central_url.rstrip("/")
+    verify = os.environ.get("CENTRAL_CA_CERT") or False
+    if verify is False:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    app = Flask("API_Central")
+    CORS(app)
+    state = {"status": None, "central_online": None}
+
+    def set_online(ok: bool, detail: str = ""):
+        if state["central_online"] == ok:
+            return
+        state["central_online"] = ok
+        if ok:
+            logger.info(f"Conexión con WM_Central ({central_url}) establecida.")
+        else:
+            logger.warning(f"Imposible conectar con WM_Central ({central_url}): {detail}. Se reintentará en cada petición.")
+
+    def last_known_status():
+        """Último estado conocido. Sin Central no se conoce el estado real de las WS: DESCONECTADAS."""
+        data = dict(state["status"])
+        data["stations"] = [dict(s, status="OFFLINE", flow=0.0) for s in data.get("stations", [])]
+        data["operators"] = [dict(o, connected_socket=False, watering_ws=None) for o in data.get("operators", [])]
+        data["services"] = {}
+        data["central_online"] = False
+        return data
+
+    @app.route("/api/central/health", methods=["GET"])
+    def gateway_health():
+        try:
+            ok = requests.get(f"{central_url}/api/central/health", verify=verify, timeout=3).status_code == 200
+        except requests.RequestException:
+            ok = False
+        return jsonify({
+            "status": "ok",
+            "service": "API_Central",
+            "central_bound": ok,
+            "timestamp": datetime.datetime.now().isoformat()
+        }), 200
+
+    @app.route("/api/central/<path:path>", methods=["GET", "POST", "PUT", "DELETE"])
+    def gateway(path: str):
+        headers = {"X-Forwarded-For": caller_ip()}
+        for name in ("Content-Type", "X-API-Key"):
+            if request.headers.get(name):
+                headers[name] = request.headers[name]
+        try:
+            r = requests.request(
+                request.method, f"{central_url}/api/central/{path}", params=request.args,
+                data=request.get_data(), headers=headers, verify=verify, timeout=(3, 6)
+            )
+            set_online(True)
+        except requests.RequestException as e:
+            set_online(False, type(e).__name__)
+            if request.method == "GET" and path == "status" and state["status"]:
+                return jsonify(last_known_status()), 200
+            return jsonify({"success": False, "error": "WM_Central no disponible"}), 503
+
+        if request.method == "GET" and path == "status" and r.status_code == 200:
+            try:
+                state["status"] = r.json()
+            except ValueError:
+                pass
+        return Response(r.content, status=r.status_code,
+                        content_type=r.headers.get("Content-Type", "application/json"))
+
+    return app
+
+
+def main():
+    import common.crypto_utils as crypto_utils
+
+    logging.basicConfig(level=logging.INFO, datefmt="%H:%M:%S",
+                        format="%(asctime)s [%(levelname)s] [API_Central] %(message)s")
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+
+    def arg(name, default):
+        if name in sys.argv and sys.argv.index(name) + 1 < len(sys.argv):
+            return sys.argv[sys.argv.index(name) + 1]
+        return default
+
+    port = int(arg("--port", os.environ.get("PORT", 3100)))
+    central_url = arg("--central", os.environ.get("CENTRAL_URL", "https://127.0.0.1:3000"))
+    app = create_gateway(central_url)
+    ssl_context = None
+    if crypto_utils.ssl_enabled("API_CENTRAL"):
+        ssl_context = crypto_utils.ensure_self_signed_cert(
+            crypto_utils.default_cert_dir(), "api_central", extra_hosts=["wm_api_central"])
+    logger.info(f"API_Central independiente en {'https' if ssl_context else 'http'}://0.0.0.0:{port} -> {central_url}")
+    app.run(host="0.0.0.0", port=port, ssl_context=ssl_context, debug=False, use_reloader=False)
+
+
+if __name__ == "__main__":
+    main()

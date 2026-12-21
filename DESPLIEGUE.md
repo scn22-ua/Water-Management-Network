@@ -35,6 +35,32 @@ docker compose up -d wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02   # PC 2
 
 Menú de un Monitor (registrarse, darse de baja, re-autenticarse): `docker attach wm_ws_m_01` (salir sin pararlo: `Ctrl+P`, `Ctrl+Q`).
 
+## 1b. Resiliencia
+
+Cada componente se puede parar y volver a arrancar sin reiniciar los demás. Para probarlo en local:
+`docker stop <contenedor>`, comprobar el resto y `docker start <contenedor>`.
+
+| Si cae... | Qué deja de funcionar | Qué sigue funcionando | Al volver |
+|---|---|---|---|
+| API_Central (`wm_api_central`) | El Front avisa "API_Central no disponible"; WM_W no puede notificar | Central, riegos, operarios, Registry | El Front y WM_W se recuperan solos |
+| WM_Central | No se admiten riegos nuevos | El riego en curso termina en la WS | Las WS se re-autentican, el resultado pendiente se registra y llega al operario |
+| WM_Registry | Altas y bajas | Riegos y WS ya registradas (también si la Central se reinicia) | Se vuelven a admitir altas |
+| Kafka | Peticiones y órdenes nuevas | Paneles, Front y riego en curso | Se entregan los mensajes pendientes. Se puede arrancar todo con Kafka caído |
+| WM_W | Alertas de clima | Todo lo demás | Reenvía el estado del clima en el siguiente ciclo |
+| Monitor (WM_WS_M) | Su WS queda DESCONECTADA y no admite riegos, ni manuales | Su riego en curso termina; el resto de WS | Se re-autentica sola |
+| Engine (WM_WS_E) | Su WS queda AVERIADA y se avisa al operario | El resto de WS | Envía el resultado parcial del riego interrumpido |
+| Operario (WM_FO) | Su panel | El riego sigue | Ve el resultado de su servicio |
+| Front | La página | Todo lo demás | - |
+
+Cómo está hecho:
+- `ResilientProducer` (`common/kafka_config.py`): cola de salida con reintentos y caducidad por mensaje. Se cifra al enviar, con la clave vigente.
+- Los mensajes que Kafka repite tras una caída se descartan por su identificador. Las peticiones de riego de más de 60 s (`REQUEST_MAX_AGE_S`) se rechazan en vez de ejecutarse tarde.
+- El Monitor envía un latido (`PING`) cada 5 s; la Central da la WS por desconectada tras 20 s sin recibirlo.
+- El Engine guarda el riego en curso en `ws_state/` cada segundo para no perder lo ya regado.
+- La Central vigila Kafka, Registry, WM_W y OpenWeather, y muestra sus caídas y restauraciones en su panel, en el Front y en la auditoría.
+
+**API_Central independiente.** `python API_Central.py --port 3100 --central https://wm_central:3000` la ejecuta como proceso propio que reenvía las peticiones a WM_Central. En local ya funciona así. En Railway sigue integrada en WM_Central (parar ese servicio para las dos). Para separarla allí hay que crear un servicio más con este repositorio, start command `python -u API_Central.py` y `CENTRAL_URL=https://<central>.up.railway.app`, y poner su dominio en `API_CENTRAL_URL` del Front y de WM_W.
+
 ## 2. Seguridad implementada (requisitos del PDF)
 
 ### Canal seguro WM_WS_M ↔ WM_Registry (HTTPS)

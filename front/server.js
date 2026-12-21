@@ -126,6 +126,8 @@ function proxyToCentral(req, res) {
     };
 
     const proxyReq = client.request(options, (proxyRes) => {
+        // API_Central puede caer a mitad de una respuesta: no debe tumbar el Front
+        proxyRes.on('error', () => res.destroy());
         const outHeaders = {};
         for (const [k, v] of Object.entries(proxyRes.headers)) {
             if (!HOP_BY_HOP.has(k.toLowerCase())) outHeaders[k] = v;
@@ -144,12 +146,13 @@ function proxyToCentral(req, res) {
     proxyReq.on('error', (err) => {
         if (res.headersSent) { res.end(); return; }
         enviarJson(res, 502, {
-            error: 'No se pudo conectar con API_Central',
+            error: 'API_Central no disponible',
             target: API_CENTRAL_URL,
             detail: err.message,
         });
     });
 
+    req.on('error', () => proxyReq.destroy());
     req.pipe(proxyReq, { end: true });
 }
 
@@ -200,12 +203,14 @@ function handler(req, res) {
     fs.createReadStream(filePath).pipe(res);
 }
 
+process.on('uncaughtException', (err) => console.error(`Error no controlado: ${err.message}`));
+
 const useSsl = sslEnabled() && ensureCert();
 const server = useSsl
     ? https.createServer({ cert: fs.readFileSync(CERT_PATH), key: fs.readFileSync(KEY_PATH) }, handler)
     : http.createServer(handler);
 
-
+server.on('error', (err) => { console.error(`No se pudo arrancar el Front: ${err.message}`); process.exit(1); });
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`Front (Node.js) escuchando en ${useSsl ? 'https' : 'http'}://0.0.0.0:${PORT}`);
     console.log(`Consumiendo API_Central en: ${API_CENTRAL_URL}`);

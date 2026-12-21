@@ -2,12 +2,12 @@
 # Añade Kafka y WM_Central en local; el resto de servicios vienen de docker-compose.yml.
 #
 #   docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up -d --build \
-#       kafka wm_central wm_registry wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02
+#       kafka wm_central wm_api_central wm_registry wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02
 #
 # .env.local (no se sube a GitHub) lleva:
 #   KAFKA_BROKER=kafka:9092
 #   CENTRAL_WS_ADDR=wm_central:9000
-#   API_CENTRAL_URL=https://wm_central:3000
+#   API_CENTRAL_URL=https://wm_api_central:3100
 #   REGISTRY_URL=https://wm_registry:9200
 #   OPENWEATHER_API_KEY=...
 services:
@@ -40,11 +40,41 @@ services:
     volumes:
       - ./certs:/app/certs
       - ./logs:/app/logs
+      - central_data:/app/data   # la BD sobrevive aunque se recree el contenedor
     networks: [wm_network]
     restart: unless-stopped
     environment:
+      - WM_DB_PATH=/app/data/central.db
       - PYTHONUNBUFFERED=1
       - PYTHONIOENCODING=utf-8
       - REGISTRY_URL=${REGISTRY_URL}
       - CENTRAL_API_KEY=${CENTRAL_API_KEY:-}
       - CERT_OWNER_NAME=${CERT_OWNER_NAME:-Sergio Cortes Netlennii}
+
+  # API_Central en su propio contenedor: se puede parar sin afectar al riego
+  # (docker stop wm_api_central) y solo deja sin datos al Front y sin avisos a WM_W.
+  wm_api_central:
+    image: wm_app:latest
+    container_name: wm_api_central
+    command: python -u API_Central.py --port 3100 --central https://wm_central:3000
+    ports: ["3100:3100"]
+    volumes: ["./certs:/app/certs"]
+    networks: [wm_network]
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+      - PYTHONIOENCODING=utf-8
+      - CERT_OWNER_NAME=${CERT_OWNER_NAME:-Sergio Cortes Netlennii}
+
+  # En local el Front y WM_W pasan siempre por el contenedor de API_Central
+  wm_front:
+    environment:
+      - API_CENTRAL_URL=https://wm_api_central:3100
+
+  wm_w:
+    command: python -u WM_W.py https://wm_api_central:3100 --web-port 5000 --cities-file /app/config/cities.txt
+    environment:
+      - API_CENTRAL_URL=https://wm_api_central:3100
+
+volumes:
+  central_data:

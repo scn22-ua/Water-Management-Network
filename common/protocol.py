@@ -78,14 +78,14 @@ def send_frame(sock: socket.socket, message: str, wait_ack: bool = True, timeout
             return False
     return True
 
-def recv_frame(sock: socket.socket, send_ack: bool = True, timeout: float = 10.0) -> str:
+def recv_frame(sock: socket.socket, send_ack: bool = True, timeout: float = 10.0, stx_read: bool = False) -> str:
     """
     Lee un mensaje <STX><DATA><ETX><LRC> del socket, verifica el LRC y opcionalmente envía <ACK>/<NAK>.
-    Devuelve la cadena desempaquetada.
+    Devuelve la cadena desempaquetada. stx_read=True si el <STX> inicial ya se ha leído.
     """
     sock.settimeout(timeout)
     # 1. Buscar STX (puede haber bytes de control intermedios como ENQ o EOT)
-    while True:
+    while not stx_read:
         b = recv_exact(sock, 1, timeout=timeout)
         if b == STX:
             break

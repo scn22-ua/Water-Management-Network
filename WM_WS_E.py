@@ -13,6 +13,7 @@ Ejemplos:
 
 import os
 import sys
+import json
 import time
 import socket
 import select
@@ -40,6 +41,7 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 logger = logging.getLogger("WM_WS_E")
+logging.getLogger("kafka").setLevel(logging.CRITICAL)  # los avisos de Kafka los da ResilientProducer
 logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
 # Instancia global para las rutas Flask del motor
@@ -98,6 +100,8 @@ def ws_api_action():
             return jsonify({"success": False, "error": "No se puede regar: la estación tiene una avería activa (KO)."})
         if engine_instance.is_watering:
             return jsonify({"success": False, "error": "Ya hay un riego en curso."})
+        if engine_instance.problem():
+            return jsonify({"success": False, "error": f"No se puede regar: {engine_instance.problem()}"})
         
         duration = int(data.get("duration", 15))
         operator = f"LOCAL_{engine_instance.ws_id}"
@@ -134,6 +138,18 @@ class WateringStationEngine:
 
         self.producer = None
 
+        # Caídas de otros componentes
+        self.keys_revoked = False
+        self.central_problem = "Esperando la conexión con WM_Central"  # None = conectada
+        self.kafka_ok = None
+        # Resultados de riego enviados hace poco: se reenvían si la Central vuelve con otra clave
+        self.recent_finals = []
+        self.seen_commands = kconfig.SeenMessages()
+        self.undecoded = []         # órdenes recibidas antes que la clave que las descifra
+        self.state_file = os.path.join(
+            os.environ.get("WS_STATE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ws_state")),
+            f"{self.ws_id}.json")
+
         # Historial de eventos locales
         self.local_events = []
         self.events_lock = threading.Lock()
@@ -150,12 +166,26 @@ class WateringStationEngine:
             if len(self.local_events) > 40:
                 self.local_events.pop()
 
+    def problem(self):
+        """Motivo por el que la estación no admite riegos ahora mismo (None = todo bien)."""
+        if not self.monitor_connected:
+            return "Estación averiada: el Monitor no responde."
+        if self.keys_revoked:
+            return "Claves revocadas por WM_Central. Hay que re-autenticarse desde el menú del Monitor."
+        if not self.sym_key:
+            return f"{self.central_problem or 'Imposible conectar con WM_Central'}."
+        return None
+
     def get_status_dict(self) -> dict:
         status_str = "AVAILABLE"
         if self.simulated_ko:
             status_str = "LEAK"
         elif self.is_watering:
             status_str = "WATERING"
+        elif not self.monitor_connected:
+            status_str = "FAULT"
+        elif self.problem():
+            status_str = "OUT_OF_SERVICE"
 
         with self.events_lock:
             events_copy = list(self.local_events)
@@ -172,6 +202,7 @@ class WateringStationEngine:
             "current_operator": self.current_operator or "-",
             "simulated_ko": self.simulated_ko,
             "monitor_connected": self.monitor_connected,
+            "problem": self.problem() or ("Kafka no disponible. Se reintentará automáticamente." if self.kafka_ok is False else None),
             "has_sym_key": bool(self.sym_key),
             "monitor_addr": f"{self.monitor_host}:{self.monitor_port}",
             "kafka_broker": self.kafka_broker,
@@ -187,8 +218,7 @@ class WateringStationEngine:
         while self.running:
             try:
                 logger.info(f"Conectando al Monitor en {self.monitor_host}:{self.monitor_port}...")
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.connect((self.monitor_host, self.monitor_port))
+                s = socket.create_connection((self.monitor_host, self.monitor_port), timeout=5)
                 self.monitor_sock = s
                 self.monitor_connected = True
                 self.add_event("MONITOR", f"Conectado a Monitor WM_WS_M en {self.monitor_host}:{self.monitor_port}")
@@ -198,14 +228,22 @@ class WateringStationEngine:
                     # Esperar PING o actualización de clave del monitor
                     msg = protocol.recv_frame(s, send_ack=False, timeout=10.0)
                     if not msg:
-                        break
-                    
+                        raise ConnectionError("conexión cerrada por el Monitor")
+
                     if msg.startswith(f"KEY{protocol.DELIMITER}"):
-                        self.sym_key = msg.split(protocol.DELIMITER, 1)[1].strip()
-                        self.add_event("SEGURIDAD", "Clave simétrica recibida desde Monitor.")
-                        logger.info(f"Clave simétrica actualizada para {self.ws_id}.")
+                        self.set_key(msg.split(protocol.DELIMITER, 1)[1].strip())
+                    elif msg.startswith("NO_CENTRAL"):
+                        # Central caída: el riego en curso sigue; no se admiten riegos nuevos
+                        problem = msg.split(protocol.DELIMITER, 1)[-1]
+                        self.sym_key = None
+                        self.keys_revoked = False
+                        if problem != self.central_problem:
+                            self.central_problem = problem
+                            self.add_event("CENTRAL", f"{problem}." + (" El riego en curso continúa." if self.is_watering else ""))
+                            logger.warning(f"{problem}.")
                     elif msg == "KEY_REVOKED":
                         self.sym_key = None
+                        self.keys_revoked = True
                         if self.is_watering:
                             self.stop_requested = True
                         self.add_event("SEGURIDAD", "Clave simétrica REVOCADA. Esperando re-autenticación.")
@@ -217,9 +255,11 @@ class WateringStationEngine:
                             protocol.send_frame(s, "PONG", wait_ack=False)
 
             except Exception as e:
+                if self.monitor_connected:
+                    self.add_event("MONITOR", "Monitor no responde: estación AVERIADA."
+                                   + (" El riego en curso continúa hasta terminar." if self.is_watering else ""))
                 self.monitor_connected = False
                 logger.warning(f"Conexión con Monitor perdida: {e}. Reconectando en 3s...")
-                self.add_event("MONITOR", f"Conexión con Monitor interrumpida ({e})")
                 if self.monitor_sock:
                     try:
                         self.monitor_sock.close()
@@ -228,13 +268,103 @@ class WateringStationEngine:
                     self.monitor_sock = None
                 time.sleep(3)
 
+    def set_key(self, key: str):
+        restored = self.central_problem is not None or self.keys_revoked
+        changed = key != self.sym_key
+        self.sym_key = key
+        self.central_problem = None
+        self.keys_revoked = False
+        if restored:
+            self.add_event("CENTRAL", "Conexión con WM_Central establecida.")
+        if not changed:
+            return
+        self.add_event("SEGURIDAD", "Clave simétrica recibida desde Monitor.")
+        logger.info(f"Clave simétrica actualizada para {self.ws_id}.")
+        # Un resultado enviado justo cuando caía la Central pudo perderse: se repite con la
+        # clave nueva (la Central descarta los que ya tenía registrados).
+        now = time.monotonic()
+        resend, self.recent_finals = [p for t, p in self.recent_finals if now - t < 120], []
+        for payload in resend:
+            self.send_final(payload)
+        waiting, self.undecoded = [w for t, w in self.undecoded if now - t < 20], []
+        for wire in waiting:
+            command = self.decode_command(wire, retry=True)
+            if command:
+                self.process_command(command)
+
+    # =========================================================================
+    # TELEMETRÍA Y ESTADO DEL RIEGO (sobrevive a la caída del propio Engine)
+    # =========================================================================
+    def _build_telemetry(self, payload: dict):
+        """Cifra con la clave vigente en el momento del envío. Sin clave, el mensaje espera."""
+        if not self.sym_key:
+            return None
+        return {"ws_id": self.ws_id, "encrypted": True, "payload": crypto_utils.encrypt_json(payload, self.sym_key)}
+
+    def send_final(self, payload: dict):
+        """Envía el resultado del riego; si Kafka o la Central no están, espera a que vuelvan."""
+        def deliver():
+            wire = self._build_telemetry(payload)
+            if wire:
+                self.recent_finals.append((time.monotonic(), payload))
+                self.recent_finals = self.recent_finals[-20:]
+            return wire
+
+        item = self.producer.send(kconfig.TOPIC_TELEMETRY, deliver, ttl=24 * 3600, key=self.ws_id)
+
+        def clear_when_sent():
+            item.done.wait()
+            saved = self._read_state()
+            if item.ok and saved and saved.get("start_time") == payload.get("start_time"):
+                try:
+                    os.remove(self.state_file)
+                except OSError:
+                    pass
+        threading.Thread(target=clear_when_sent, daemon=True).start()
+
+    def _save_state(self, payload: dict):
+        try:
+            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, self.state_file)
+        except OSError as e:
+            logger.warning(f"No se pudo guardar el estado del riego: {e}")
+
+    def _read_state(self):
+        try:
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def recover_state(self):
+        """Si el Engine cayó durante un riego, envía ahora su resultado con lo ya regado."""
+        saved = self._read_state()
+        if not saved:
+            return
+        if saved.get("event") == "UPDATE":
+            saved["event"] = "ABORTED"
+        saved["flow"] = 0.0
+        self.accumulated_volume = float(saved.get("accumulated_vol") or 0.0)
+        message = f"Recuperado el riego interrumpido: {self.accumulated_volume:.2f} L en {saved.get('duration', 0)}s."
+        logger.info(message)
+        self.add_event("RIEGO", message)
+        self.send_final(saved)
+
+    def _on_kafka_state(self, ok: bool):
+        restored = self.kafka_ok is False and ok
+        self.kafka_ok = ok
+        if restored:
+            self.add_event("KAFKA", "Conexión con Kafka restaurada.")
+        elif not ok:
+            self.add_event("KAFKA", "Kafka no disponible. Se reintentará automáticamente.")
+
     def start_kafka(self):
         logger.info(f"Conectando a Kafka broker en {self.kafka_broker}...")
-        try:
-            self.producer = kconfig.create_producer(self.kafka_broker)
-            logger.info("✅ Productor Kafka de Engine inicializado.")
-        except Exception as e:
-            logger.error(f"❌ Error al inicializar productor Kafka en Engine: {e}")
+        self.producer = kconfig.ResilientProducer(self.kafka_broker, on_state=self._on_kafka_state)
+        self.recover_state()
 
         # Consumidor de comandos dirigidos a esta estación
         t = threading.Thread(target=self.kafka_commands_loop, daemon=True)
@@ -261,6 +391,8 @@ class WateringStationEngine:
         while self.running:
             try:
                 msg_batch = consumer.poll(timeout_ms=500)
+                if msg_batch:
+                    kconfig.commit_now(consumer)
                 for tp, messages in msg_batch.items():
                     for record in messages:
                         data = record.value
@@ -273,23 +405,34 @@ class WateringStationEngine:
                                     logger.warning(f"Orden Kafka en claro rechazada en {self.ws_id}.")
                                     self.add_event("SEGURIDAD", "Orden Kafka sin cifrar rechazada.")
                                     continue
-                                if data.get("encrypted"):
-                                    if not self.sym_key:
-                                        logger.warning(f"Orden cifrada ignorada en {self.ws_id}: sin clave simétrica.")
-                                        continue
-                                    decrypted = crypto_utils.decrypt_json(data.get("payload", ""), self.sym_key, ttl=crypto_utils.MSG_TTL)
-                                    if decrypted is None:
-                                        logger.error(f"Error al descifrar orden Kafka en {self.ws_id} (posible MITM o clave revocada).")
-                                        self.add_event("SEGURIDAD", "Orden Kafka rechazada: fallo de descifrado.")
-                                        continue
-                                    data = decrypted
+                                data = self.decode_command(data)
+                                if data is None:
+                                    continue
                                 self.process_command(data)
             except Exception as e:
                 logger.error(f"Error procesando comandos Kafka: {e}")
                 time.sleep(1)
 
+    def decode_command(self, wire: dict, retry: bool = False):
+        """
+        Descifra una orden de la Central. Si aún no se tiene la clave con la que viene cifrada
+        (la Central o el Monitor acaban de reiniciarse), se guarda y se prueba con la siguiente.
+        """
+        data = crypto_utils.decrypt_json(wire.get("payload", ""), self.sym_key, ttl=crypto_utils.MSG_TTL) if self.sym_key else None
+        if data is not None:
+            return data
+        if not retry:
+            self.undecoded.append((time.monotonic(), wire))
+            self.undecoded = self.undecoded[-20:]
+        if self.sym_key and self.monitor_connected:
+            logger.error(f"Error al descifrar orden Kafka en {self.ws_id} (posible MITM o clave renovada).")
+            self.add_event("SEGURIDAD", "Mensajes con WM_Central no comprensibles: fallo de descifrado.")
+        return None
+
     def process_command(self, data: dict):
         cmd = data.get("command")
+        if self.seen_commands.is_repeated((cmd, data.get("timestamp"))):
+            return
         logger.info(f"📥 Orden recibida desde Central: {cmd}")
 
         if cmd == "START_WATERING":
@@ -316,6 +459,11 @@ class WateringStationEngine:
         if self.simulated_ko:
             logger.error("No se puede iniciar el riego: fallo/fuga activa en el motor.")
             self.add_event("AVISO", "Denegado inicio de riego: averia/fuga activa.")
+            return
+
+        if self.problem():
+            logger.error(f"No se puede iniciar el riego: {self.problem()}")
+            self.add_event("AVISO", f"Denegado inicio de riego: {self.problem()}")
             return
 
         self.is_watering = True
@@ -366,19 +514,12 @@ class WateringStationEngine:
                 "accumulated_vol": round(self.accumulated_volume, 2),
                 "duration": elapsed,
                 "remaining": max(0, duration_sec - elapsed),
+                "start_time": self.start_time.isoformat(),
                 "timestamp": datetime.datetime.now().isoformat()
             }
-            if self.producer and self.sym_key:
-                try:
-                    wire_telem = {
-                        "ws_id": self.ws_id,
-                        "encrypted": True,
-                        "payload": crypto_utils.encrypt_json(telemetry, self.sym_key)
-                    }
-                    self.producer.send(kconfig.TOPIC_TELEMETRY, wire_telem)
-                    self.producer.flush()
-                except Exception as e:
-                    logger.error(f"Error enviando telemetria Kafka: {e}")
+            self._save_state(telemetry)
+            self.producer.send(kconfig.TOPIC_TELEMETRY, lambda t=telemetry: self._build_telemetry(t),
+                               ttl=5, key=self.ws_id)
 
             print(f"   [RIEGO {self.ws_id}] {elapsed}/{duration_sec}s | Caudal: {current_flow:.1f} L/min | Total: {self.accumulated_volume:.2f} L", end="\r")
 
@@ -408,19 +549,10 @@ class WateringStationEngine:
             "start_time": self.start_time.isoformat() if self.start_time else None,
             "timestamp": datetime.datetime.now().isoformat()
         }
-        if self.producer and not self.sym_key:
-            logger.warning(f"Fin de riego de {self.ws_id} no notificado: sin clave simétrica (no se envía en claro).")
-        if self.producer and self.sym_key:
-            try:
-                wire_final = {
-                    "ws_id": self.ws_id,
-                    "encrypted": True,
-                    "payload": crypto_utils.encrypt_json(final_payload, self.sym_key)
-                }
-                self.producer.send(kconfig.TOPIC_TELEMETRY, wire_final)
-                self.producer.flush()
-            except Exception as e:
-                logger.error(f"Error enviando mensaje final de riego: {e}")
+        if not self.sym_key:
+            logger.warning(f"Fin de riego de {self.ws_id}: se notificará cuando vuelva la conexión con WM_Central.")
+        self._save_state(final_payload)
+        self.send_final(final_payload)
 
     def start_web_server(self):
         """
@@ -477,12 +609,12 @@ class WateringStationEngine:
                 break
 
     def run(self):
-        # 1. Hilo para conectar con el Monitor por sockets
+        # 1. Conectar a Kafka (no bloquea: si el broker está caído, se reintenta en segundo plano)
+        self.start_kafka()
+
+        # 2. Hilo para conectar con el Monitor por sockets
         t_mon = threading.Thread(target=self.connect_monitor, daemon=True)
         t_mon.start()
-
-        # 2. Conectar a Kafka
-        self.start_kafka()
 
         # 3. Arrancar servidor web dedicado para esta estación
         t_web = threading.Thread(target=self.start_web_server, daemon=True)

@@ -3,6 +3,7 @@
 .env
 .env.local
 ws_creds/
+ws_state/
 logs/
 certs/*.key
 certs/*.pem

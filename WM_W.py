@@ -593,6 +593,14 @@ class WeatherControlOffice:
             except Exception as e:
                 logger.warning(f"Error notificando clima de {ws_id} a API_Central: {e}")
 
+        # Latido: la Central muestra si WM_W y OpenWeather funcionan
+        consulted = [w for w in weather.values() if w.get("source") != "SIMULACION"]
+        openweather_ok = any(not w.get("error") for w in consulted) if consulted and self.api_key else None
+        try:
+            self._central("PUT", "/api/central/weather/status", json={"openweather_ok": openweather_ok})
+        except Exception as e:
+            logger.warning(f"No se pudo enviar el latido a API_Central: {e}")
+
         # Quitar del panel estaciones dadas de baja
         ids = {s["id"] for s in stations}
         with self.lock:

@@ -60,6 +60,8 @@
         Puerto Web Local: <strong>{{ web_port }}</strong>
     </div>
 
+    <div id="cajaProblema" style="display:none;background:#f8d7da;border:1px solid #aa6666;color:#721c24;padding:8px 10px;font-size:12px;margin-bottom:12px;"></div>
+
     <div class="grid-dos-col">
         <div class="bloque">
             <div class="bloque-titulo">Estado y Mediciones</div>
@@ -122,6 +124,9 @@
             document.getElementById('txtMonitor').innerText=data.monitor_addr||'-';
             document.getElementById('txtKafka').innerText=data.kafka_broker||'-';
             document.getElementById('txtOperario').innerText=data.current_operator||'-';
+            var cajaProblema=document.getElementById('cajaProblema');
+            cajaProblema.innerText=data.problem||'';
+            cajaProblema.style.display=data.problem?'block':'none';
             var cajaValvula=document.getElementById('cajaValvula');
             var txtEstado=document.getElementById('txtEstado');
             if(data.simulated_ko) {
@@ -132,6 +137,10 @@
                 cajaValvula.className='caja-valvula valvula-abierta';
                 cajaValvula.innerText='ELECTROVALVULA ABIERTA (SUMINISTRANDO AGUA)';
                 txtEstado.innerText='REGANDO'; txtEstado.style.color='#004085';
+            } else if(data.status==='FAULT') {
+                cajaValvula.className='caja-valvula valvula-fuga';
+                cajaValvula.innerText='ESTACION AVERIADA (SIN MONITOR)';
+                txtEstado.innerText='AVERIADA'; txtEstado.style.color='#721c24';
             } else if(data.status==='OUT_OF_SERVICE') {
                 cajaValvula.className='caja-valvula';
                 cajaValvula.innerText='ESTACION FUERA DE SERVICIO (BLOQUEADA)';

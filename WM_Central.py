@@ -50,6 +50,14 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 logger = logging.getLogger("WM_Central")
+logging.getLogger("kafka").setLevel(logging.CRITICAL)  # los avisos de Kafka los da ResilientProducer
+
+# Una petición de riego que esperó más que esto en Kafka (Central caída) ya no se ejecuta
+REQUEST_MAX_AGE_S = float(os.environ.get("REQUEST_MAX_AGE_S", 60))
+# Sin latido del Monitor durante este tiempo la WS se da por desconectada (el Monitor envía PING cada pocos segundos)
+HEARTBEAT_TIMEOUT_S = 20.0
+# Sin noticias de WM_W durante este tiempo se considera caído
+WEATHER_TIMEOUT_S = 20.0
 
 app = Flask(
     __name__,
@@ -81,7 +89,14 @@ class CentralSystem:
         self.fo_socket_lock = threading.Lock()
 
         self.producer = None
-        self.consumer_thread = None
+        self.started_at = time.time()
+        self.key_assigned_at = {}   # ws_id -> instante (epoch) en que se asignó su clave actual
+        self.watering_deadline = {} # ws_id -> instante límite para saber algo del riego en curso
+        # Estado de los componentes de los que depende la Central (None = aún no se sabe)
+        self.services = {"kafka": None, "registry": None, "wm_w": None, "openweather": None}
+        self.services_lock = threading.Lock()
+        self.weather_seen = 0.0
+        self.seen_requests = kconfig.SeenMessages()
 
         self.last_known_ip = {}  # operator_id/ws_id -> última IP conocida (auditoría)
         self.recent_events = []
@@ -107,6 +122,78 @@ class CentralSystem:
                 self.recent_events.pop()
 
     # =========================================================================
+    # 0. ESTADO DE LOS COMPONENTES (caídas y restauraciones visibles en el panel y el Front)
+    # =========================================================================
+    SERVICE_MESSAGES = {
+        "kafka": ("Kafka no disponible: las órdenes y peticiones de riego esperan a que vuelva.", "Conexión con Kafka restaurada."),
+        "registry": ("WM_Registry no responde: no se admiten altas nuevas; el riego continúa.", "Conexión con WM_Registry restaurada."),
+        "wm_w": ("WM_W no responde: no se reciben alertas de clima; el riego continúa.", "Conexión con WM_W restaurada."),
+        "openweather": ("Imposible acceder al clima. Conexión con OpenWeather no disponible.", "Conexión con OpenWeather restaurada."),
+    }
+
+    def set_service(self, name: str, ok: bool):
+        with self.services_lock:
+            prev = self.services.get(name)
+            if prev == ok:
+                return
+            self.services[name] = ok
+        if prev is None and ok:
+            return  # primera conexión: no es una restauración
+        message = self.SERVICE_MESSAGES[name][1 if ok else 0]
+        logger.log(logging.INFO if ok else logging.WARNING, message)
+        db.add_audit_log("CENTRAL", "-", "SERVICE_RESTORED" if ok else "SERVICE_DOWN_ERROR", message)
+        self.add_event("SYSTEM", "CENTRAL", "RESTORED" if ok else "ERROR", message)
+
+    def services_status(self) -> dict:
+        with self.services_lock:
+            return dict(self.services)
+
+    def weather_heartbeat(self, openweather_ok):
+        self.weather_seen = time.monotonic()
+        self.set_service("wm_w", True)
+        if openweather_ok is not None:
+            self.set_service("openweather", bool(openweather_ok))
+
+    def supervisor_loop(self):
+        """Vigila Registry y WM_W, y libera las WS cuyo riego se quedó sin noticias."""
+        registry_url = os.environ.get("REGISTRY_URL", "").rstrip("/")
+        failures = 0
+        while self.running:
+            try:
+                if registry_url:
+                    try:
+                        r = requests.get(f"{registry_url}/api/registry/health",
+                                         verify=registry_tls.requests_verify(registry_url), timeout=4)
+                        failures = 0 if r.status_code == 200 else failures + 1
+                    except Exception:
+                        failures += 1
+                    if failures == 0:
+                        self.set_service("registry", True)
+                    elif failures >= 2:
+                        self.set_service("registry", False)
+                if self.weather_seen and time.monotonic() - self.weather_seen > WEATHER_TIMEOUT_S:
+                    self.set_service("wm_w", False)
+                self.release_lost_waterings()
+            except Exception as e:
+                logger.error(f"Error en el supervisor: {e}")
+            time.sleep(5)
+
+    def release_lost_waterings(self):
+        for ws_id, deadline in list(self.watering_deadline.items()):
+            st = db.get_station(ws_id)
+            if not st or st["status"] != "WATERING":
+                self.watering_deadline.pop(ws_id, None)
+            elif time.monotonic() > deadline:
+                self.watering_deadline.pop(ws_id, None)
+                message = f"Sin noticias del riego de {ws_id}: se da por perdido y la estación queda libre."
+                logger.warning(message)
+                db.update_station_status(ws_id, "OUT_OF_SERVICE" if st.get("weather_alert") else "AVAILABLE")
+                db.add_audit_log(ws_id, "-", "WATERING_LOST_ERROR", message)
+                self.add_event(ws_id, "SYSTEM", "ERROR", message)
+                if st.get("current_operator"):
+                    self.notify_operator(st["current_operator"], ws_id, "FAULT", message)
+
+    # =========================================================================
     # 1. SERVIDOR DE SOCKETS (Comunicación segura con WM_WS_M)
     # =========================================================================
     def start_socket_server(self):
@@ -126,9 +213,8 @@ class CentralSystem:
                 )
                 t.start()
             except Exception as e:
-                if self.running:
-                    logger.error(f"Error aceptando conexión socket: {e}")
-                break
+                logger.error(f"Error aceptando conexión socket: {e}")
+                time.sleep(0.5)
 
     def handle_ws_monitor_connection(self, sock: socket.socket, addr):
         client_ip = addr[0] if addr else "-"
@@ -179,6 +265,8 @@ class CentralSystem:
                 deny_reason = None
                 if remote_valid is False:
                     deny_reason = remote_reason or f"Credenciales de {ws_id} rechazadas por WM_Registry"
+                elif remote_valid is None and remote_reason and not db.check_station_token(ws_id, auth_token):
+                    deny_reason = f"WM_Registry no responde y {ws_id} no se puede validar todavía"
                 elif not st or not st.get("registered"):
                     deny_reason = f"Estación {ws_id} no registrada en WM_Registry"
                 elif not db.check_station_token(ws_id, auth_token):
@@ -196,6 +284,7 @@ class CentralSystem:
                 # Autenticación exitosa: generar clave simétrica ÚNICA para esta WS
                 sym_key = crypto_utils.generate_symmetric_key()
                 db.set_station_sym_key(ws_id, sym_key)
+                self.key_assigned_at[ws_id] = time.time()
 
                 # Si tiene alerta climática activa, pasa a OUT_OF_SERVICE; si no, AVAILABLE
                 if st.get("weather_alert"):
@@ -228,9 +317,10 @@ class CentralSystem:
                 return
 
             # 2. Bucle de recepción de eventos del Monitor (cifrados con sym_key)
+            heartbeat = False
             while self.running:
                 try:
-                    frame = protocol.recv_frame(sock, send_ack=True, timeout=30.0)
+                    frame = protocol.recv_frame(sock, send_ack=True, timeout=HEARTBEAT_TIMEOUT_S if heartbeat else 30.0)
                     if not frame:
                         break
 
@@ -238,6 +328,10 @@ class CentralSystem:
                     curr_st = db.get_station(ws_id)
                     if not curr_st or not curr_st.get("sym_key"):
                         logger.warning(f"Claves revocadas para {ws_id}, cerrando sesión.")
+                        try:
+                            protocol.send_frame(sock, "KEYS_REVOKED", wait_ack=False, timeout=2.0)
+                        except Exception:
+                            pass
                         break
                     current_sym_key = curr_st["sym_key"]
 
@@ -262,9 +356,17 @@ class CentralSystem:
                         fault_type = data[2] if len(data) > 2 else "LEAK"
                         logger.warning(f"ALERTA: Fuga o fallo detectado en {ws_id} ({fault_type})")
                         db.update_station_status(ws_id, "LEAK")
-                        self.send_kafka_command(ws_id, "STOP_WATERING", reason="LEAK_DETECTED")
-                        db.add_audit_log(ws_id, client_ip, "FAULT_LEAK", f"Fuga detectada en {ws_id} ({fault_type})")
-                        self.add_event(ws_id, "SYSTEM", "LEAK", f"Fuga detectada en {ws_id}. Riego detenido.")
+                        if fault_type == "ENGINE_DOWN":
+                            message = f"Estación {ws_id} averiada: su Engine no responde."
+                        else:
+                            message = f"Fuga detectada en {ws_id}. Riego detenido."
+                            self.send_kafka_command(ws_id, "STOP_WATERING", reason="LEAK_DETECTED")
+                        db.add_audit_log(ws_id, client_ip, "FAULT_LEAK", f"{message} ({fault_type})")
+                        self.add_event(ws_id, "SYSTEM", "LEAK", message)
+                        # Avisar al operario al que se le estaba prestando el servicio
+                        if curr_st.get("status") == "WATERING" and curr_st.get("current_operator"):
+                            self.notify_operator(curr_st["current_operator"], ws_id, "FAULT",
+                                                 f"{message} Recibirás el resumen del riego cuando se recupere.")
 
                     elif op == "RESOLVED":
                         logger.info(f"Avería resuelta en estación {ws_id}.")
@@ -276,10 +378,14 @@ class CentralSystem:
                         self.add_event(ws_id, "SYSTEM", "AUTH", f"Avería solucionada en {ws_id}.")
 
                     elif op == "PING":
+                        heartbeat = True
                         enc_pong = crypto_utils.encrypt_text("PONG", current_sym_key)
                         protocol.send_frame(sock, f"ENC{protocol.DELIMITER}{enc_pong}", wait_ack=False)
 
                 except socket.timeout:
+                    if heartbeat:
+                        logger.warning(f"{ws_id} sin latido del Monitor. Se da por desconectada.")
+                        break
                     continue
                 except (ConnectionResetError, BrokenPipeError):
                     break
@@ -290,10 +396,13 @@ class CentralSystem:
             if ws_id:
                 logger.warning(f"Estación {ws_id} desconectada del servidor de sockets.")
                 with self.socket_lock:
+                    replaced = self.connected_ws_sockets.get(ws_id) not in (sock, None)
                     if self.connected_ws_sockets.get(ws_id) is sock:
                         del self.connected_ws_sockets[ws_id]
                 curr = db.get_station(ws_id)
-                if curr and curr.get("status") != "OUT_OF_SERVICE":
+                revoked = bool(curr) and not curr.get("sym_key")
+                # Si el Monitor ya volvió a conectar, este hilo antiguo no debe tocar el estado
+                if curr and not revoked and not replaced:
                     db.update_station_status(ws_id, "OFFLINE")
                 db.add_audit_log(ws_id, client_ip, "WS_DISCONNECTED", f"Estación {ws_id} desconectada")
                 self.add_event(ws_id, "SYSTEM", "OFFLINE", f"Estación {ws_id} desconectada")
@@ -344,6 +453,7 @@ class CentralSystem:
                 pass
             if vr.status_code == 200 and body.get("valid"):
                 logger.info(f"Token de {ws_id} verificado vía API REST de WM_Registry.")
+                self.set_service("registry", True)
                 return True, None
             if vr.status_code in (400, 401, 403, 404):
                 return False, body.get("error") or f"WM_Registry rechazó las credenciales de {ws_id}"
@@ -407,9 +517,8 @@ class CentralSystem:
                 )
                 t.start()
             except Exception as e:
-                if self.running:
-                    logger.error(f"Error aceptando conexión FO: {e}")
-                break
+                logger.error(f"Error aceptando conexión FO: {e}")
+                time.sleep(0.5)
 
     def handle_fo_connection(self, sock: socket.socket, addr):
         client_ip = addr[0] if addr else "-"
@@ -453,7 +562,7 @@ class CentralSystem:
         finally:
             if fo_id:
                 with self.fo_socket_lock:
-                    if fo_id in self.authenticated_fo_sockets:
+                    if self.authenticated_fo_sockets.get(fo_id) is sock:
                         del self.authenticated_fo_sockets[fo_id]
                 db.add_audit_log(fo_id, client_ip, "FO_DISCONNECTED", f"Operario {fo_id} desconectado")
             try:
@@ -465,16 +574,10 @@ class CentralSystem:
     # 2. KAFKA (Comandos cifrados con WS y Respuestas con FO)
     # =========================================================================
     def start_kafka(self):
+        """El productor reintenta solo, así que da igual si Kafka está caído al arrancar o cae después."""
         logger.info(f"Conectando a Kafka broker en {self.kafka_broker}...")
-        try:
-            self.producer = kconfig.create_producer(self.kafka_broker)
-            logger.info("Productor Kafka inicializado con éxito")
-        except Exception as e:
-            logger.error(f"Error al crear productor Kafka: {e}")
-            return
-
-        self.consumer_thread = threading.Thread(target=self.kafka_consumer_loop, daemon=True)
-        self.consumer_thread.start()
+        self.producer = kconfig.ResilientProducer(self.kafka_broker, on_state=lambda ok: self.set_service("kafka", ok))
+        threading.Thread(target=self.kafka_consumer_loop, daemon=True).start()
 
     def send_kafka_command(self, ws_id: str, command: str, duration: int = 0, operator_id: str = "CENTRAL", reason: str = ""):
         if not self.producer:
@@ -491,29 +594,41 @@ class CentralSystem:
                 "timestamp": datetime.datetime.now().isoformat()
             }
             st = db.get_station(target_ws)
-            sym_key = st.get("sym_key") if st else None
-
-            if not sym_key:
+            if not (st and st.get("sym_key")):
                 # Sin clave simétrica no se envía nada en claro: la WS está revocada/desconectada
                 # y el Engine ya recibe KEY_REVOKED por su Monitor.
                 if ws_id != "ALL":
                     logger.warning(f"Orden [{command}] para {target_ws} no enviada: WS sin clave simétrica (no se envía en claro).")
                 continue
-            wire_msg = {
-                "ws_id": target_ws,
-                "encrypted": True,
-                "payload": crypto_utils.encrypt_json(payload, sym_key)
-            }
 
-            try:
-                self.producer.send(kconfig.TOPIC_COMMANDS, wire_msg)
-                self.producer.flush()
-                logger.info(f"Orden Kafka cifrada enviada [{command}] para {target_ws}")
-            except Exception as e:
-                logger.error(f"Error enviando orden Kafka a {target_ws}: {e}")
+            def build(target=target_ws, body=payload):
+                # Se cifra al enviar, con la clave vigente en ese momento
+                current = db.get_station(target)
+                key = current.get("sym_key") if current else None
+                if not key:
+                    return None
+                return {"ws_id": target, "encrypted": True, "payload": crypto_utils.encrypt_json(body, key)}
+
+            # La clave se borra justo después de revocarla, así que esa orden se cifra ya
+            message = build() if reason == "KEYS_REVOKED" else build
+            on_drop = None
+            if command == "START_WATERING":
+                on_drop = lambda t=target_ws, o=operator_id: self.on_start_dropped(t, o)
+            self.producer.send(kconfig.TOPIC_COMMANDS, message, key=target_ws, on_drop=on_drop,
+                               ttl=15 if command == "START_WATERING" else 120)
+            logger.info(f"Orden Kafka cifrada [{command}] para {target_ws}")
+
+    def on_start_dropped(self, ws_id: str, operator_id: str):
+        """La orden de riego no llegó a Kafka a tiempo: se libera la estación y se avisa."""
+        st = db.get_station(ws_id)
+        if st and st["status"] == "WATERING":
+            db.update_station_status(ws_id, "AVAILABLE")
+        message = f"Riego en {ws_id} cancelado: Kafka no disponible."
+        self.add_event(ws_id, operator_id, "ERROR", message)
+        self.notify_operator(operator_id, ws_id, "REJECTED", message)
 
     def notify_operator(self, operator_id: str, ws_id: str, status: str, message: str, data: dict = None):
-        if not self.producer:
+        if not self.producer or not operator_id or operator_id == "CENTRAL":
             return
         payload = {
             "operator_id": operator_id,
@@ -523,11 +638,8 @@ class CentralSystem:
             "data": data or {},
             "timestamp": datetime.datetime.now().isoformat()
         }
-        try:
-            self.producer.send(kconfig.TOPIC_RESPONSES, payload)
-            self.producer.flush()
-        except Exception as e:
-            logger.error(f"Error enviando notificación a operario {operator_id}: {e}")
+        ttl = {"TELEMETRY": 5, "PROGRESS": 15, "FINISHED": 3600, "FAULT": 3600}.get(status, 120)
+        self.producer.send(kconfig.TOPIC_RESPONSES, payload, ttl=ttl, key=operator_id)
 
     def kafka_consumer_loop(self):
         consumer = None
@@ -555,10 +667,12 @@ class CentralSystem:
         while self.running:
             try:
                 msg_batch = consumer.poll(timeout_ms=500)
+                if msg_batch:
+                    kconfig.commit_now(consumer)
                 for tp, messages in msg_batch.items():
                     for record in messages:
                         if isinstance(record.value, dict):
-                            self.process_operator_request(record.value)
+                            self._safely(self.process_operator_request, record)
             except Exception as e:
                 logger.error(f"Error en bucle de peticiones Kafka: {e}")
                 time.sleep(1)
@@ -570,20 +684,35 @@ class CentralSystem:
                 for tp, messages in msg_batch.items():
                     for record in messages:
                         if isinstance(record.value, dict):
-                            self.process_ws_telemetry(record.value)
+                            self._safely(self.process_ws_telemetry, record)
             except Exception as e:
                 logger.error(f"Error en procesado de telemetría: {e}")
                 time.sleep(1)
 
-    def process_operator_request(self, req: dict):
+    def _safely(self, handler, record):
+        """Un mensaje defectuoso no debe hacer que se pierda el resto del lote."""
+        try:
+            handler(record.value, record.timestamp / 1000.0 if record.timestamp else None)
+        except Exception as e:
+            logger.error(f"Mensaje de Kafka descartado ({record.topic}): {e}")
+
+    def process_operator_request(self, req: dict, sent_at: float = None):
         operator_id = req.get("operator_id")
         ws_id = req.get("ws_id")
         duration = int(req.get("duration", 15))
         req_id = req.get("request_id")
         extra_base = {"request_id": req_id}
+        if self.seen_requests.is_repeated(req_id):
+            return
         fo_ip = self.actor_ip(operator_id, req.get("source_ip"))
         if operator_id and fo_ip != "-":
             self.last_known_ip[operator_id] = fo_ip
+
+        if sent_at and time.time() - sent_at > REQUEST_MAX_AGE_S:
+            logger.warning(f"Solicitud de {operator_id} para {ws_id} caducada (llegó mientras la Central no estaba).")
+            self.notify_operator(operator_id, ws_id, "REJECTED",
+                                 "Solicitud caducada: WM_Central no estaba disponible. Vuelve a pedir el riego.", extra_base)
+            return
 
         logger.info(f"Solicitud de riego recibida de {operator_id} para {ws_id} ({duration}s)")
 
@@ -627,6 +756,7 @@ class CentralSystem:
 
         db.update_station_status(ws_id, "WATERING")
         db.update_station_telemetry(ws_id, flow=0.0, accumulated_vol=0.0, operator_id=operator_id)
+        self.watering_deadline[ws_id] = time.monotonic() + 30  # la 1.ª telemetría debe llegar antes
         self.send_kafka_command(ws_id, "START_WATERING", duration=duration, operator_id=operator_id)
 
         approved_extra = dict(extra_base)
@@ -635,7 +765,7 @@ class CentralSystem:
         db.add_audit_log(operator_id, fo_ip, "WATERING_STARTED", f"Riego iniciado en {ws_id} ({duration}s)")
         self.add_event(ws_id, operator_id, "WATERING", f"Riego iniciado en {ws_id} ({duration}s)")
 
-    def process_ws_telemetry(self, telem: dict):
+    def process_ws_telemetry(self, telem: dict, sent_at: float = None):
         # Toda la telemetría de las WS debe venir cifrada con su clave simétrica
         if not telem.get("encrypted"):
             ws_plain = telem.get("ws_id") or "UNKNOWN"
@@ -650,6 +780,11 @@ class CentralSystem:
                 logger.warning(f"Telemetría cifrada recibida para {ws_id} sin clave simétrica válida.")
                 return
             decrypted = crypto_utils.decrypt_json(telem.get("payload", ""), sym_key, ttl=crypto_utils.MSG_TTL)
+            if decrypted is None and sent_at and sent_at < self.key_assigned_at.get(ws_id, self.started_at):
+                # Mensaje de antes de renovar la clave (p. ej. tras un reinicio): no es un ataque.
+                # Si era el resultado de un riego, el Engine lo reenvía con la clave nueva.
+                logger.info(f"Telemetría de {ws_id} cifrada con la clave anterior, ignorada.")
+                return
             if decrypted is None:
                 db.add_audit_log(ws_id or "UNKNOWN", self.actor_ip(ws_id), "TELEMETRY_DECRYPT_FAIL", "Fallo al descifrar telemetría Kafka (posible MITM)")
                 logger.error(f"Error descifrando telemetría de {ws_id}")
@@ -669,6 +804,14 @@ class CentralSystem:
         remaining = int(telem.get("remaining", 0))
 
         if event_type == "UPDATE":
+            if telem.get("start_time") and db.watering_already_logged(ws_id, telem["start_time"]):
+                return  # medida repetida por Kafka de un riego que ya terminó
+            st = db.get_station(ws_id)
+            if st and st["status"] == "AVAILABLE":
+                # La Central (o el Monitor) volvió con un riego en marcha: se retoma su seguimiento
+                db.update_station_status(ws_id, "WATERING")
+                self.add_event(ws_id, operator_id, "WATERING", f"Seguimiento del riego en curso de {ws_id} restaurado.")
+            self.watering_deadline[ws_id] = time.monotonic() + remaining + 90
             db.update_station_telemetry(ws_id, flow, vol, operator_id)
             # Reenviar telemetría en claro al operario por wm-responses (FO no usa cifrado simétrico)
             if operator_id and operator_id != "CENTRAL":
@@ -682,7 +825,11 @@ class CentralSystem:
             status_text = "COMPLETED" if event_type == "FINISHED" else "ABORTED"
             logger.info(f"Riego finalizado en {ws_id}. Vol: {vol:.2f} L, Dur: {duration}s ({status_text})")
 
-            start_time = telem.get("start_time", datetime.datetime.now().isoformat())
+            start_time = telem.get("start_time") or datetime.datetime.now().isoformat()
+            if db.watering_already_logged(ws_id, start_time):
+                logger.info(f"Resultado de riego de {ws_id} ya registrado (reenvío tras una caída).")
+                return
+            self.watering_deadline.pop(ws_id, None)
             end_time = datetime.datetime.now().isoformat()
             db.log_watering_event(ws_id, operator_id, start_time, end_time, duration, vol, status_text)
 
@@ -697,7 +844,7 @@ class CentralSystem:
                 else:
                     db.update_station_status(ws_id, "AVAILABLE")
 
-            self.notify_operator(operator_id, ws_id, "FINISHED", f"Riego concluido en {ws_id}.", {
+            self.notify_operator(operator_id, ws_id, "FINISHED", f"Riego concluido en {ws_id}." if status_text == "COMPLETED" else f"Riego interrumpido en {ws_id}.", {
                 "total_volume_liters": round(vol, 2),
                 "duration_sec": duration,
                 "status": status_text
@@ -782,6 +929,7 @@ def api_status():
         "stations": stations,
         "logs": logs,
         "audit_logs": audit_logs,
+        "services": central_instance.services_status(),
         "timestamp": datetime.datetime.now().isoformat()
     })
 
@@ -855,6 +1003,7 @@ def main():
 
     # Kafka en segundo plano: el panel web y API_Central arrancan aunque el broker tarde en responder
     threading.Thread(target=central_instance.start_kafka, daemon=True).start()
+    threading.Thread(target=central_instance.supervisor_loop, daemon=True).start()
 
     if use_ssl:
         cert_path, key_path = crypto_utils.ensure_self_signed_cert(crypto_utils.default_cert_dir(), "central")

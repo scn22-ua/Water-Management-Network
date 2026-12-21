@@ -17,6 +17,7 @@ import os
 import time
 import uuid
 import socket
+import select
 import threading
 import datetime
 import logging
@@ -52,6 +53,10 @@ logging.basicConfig(
     datefmt='%H:%M:%S'
 )
 logger = logging.getLogger("WM_FO")
+logging.getLogger("kafka").setLevel(logging.CRITICAL)  # los avisos de Kafka los da ResilientProducer
+
+CENTRAL_REPLY_TIMEOUT_S = 15   # sin respuesta a una petición en este tiempo: Central no disponible
+TELEMETRY_SILENCE_S = 8        # sin telemetría durante un riego en este tiempo: aviso
 logging.getLogger('werkzeug').setLevel(logging.WARNING)
 
 # =============================================================================
@@ -119,6 +124,7 @@ FO_HTML = """<!DOCTYPE html>
         <a href="https://localhost:3000" target="_blank" class="enlace-central">Panel Central (Puerto 3000)</a>
     </div>
 
+    <div id="cajaProblema" style="display:none;background:#f8d7da;border:1px solid #aa6666;color:#721c24;padding:8px 10px;font-size:12px;margin-bottom:12px;"></div>
     <div id="mensajeAviso">Accion ejecutada correctamente.</div>
 
     <div class="info-red">
@@ -198,6 +204,10 @@ FO_HTML = """<!DOCTYPE html>
                 const res = await fetch('/api/status');
                 const data = await res.json();
 
+                const problema = document.getElementById('cajaProblema');
+                problema.textContent = data.problem || '';
+                problema.style.display = data.problem ? 'block' : 'none';
+
                 const caja = document.getElementById('cajaEstado');
                 const txtEstado = document.getElementById('txtEstado');
                 const txtWs = document.getElementById('txtWs');
@@ -225,6 +235,9 @@ FO_HTML = """<!DOCTYPE html>
                 } else if (status === 'REJECTED') {
                     caja.classList.add('estado-rejected');
                     caja.textContent = 'SOLICITUD RECHAZADA';
+                } else if (status === 'FAULT' || status === 'ABORTED' || status === 'ERROR') {
+                    caja.classList.add('estado-rejected');
+                    caja.textContent = {FAULT: 'ESTACION AVERIADA', ABORTED: 'RIEGO INTERRUMPIDO', ERROR: 'SIN CONEXION CON EL SISTEMA'}[status];
                 } else {
                     caja.classList.add('estado-idle');
                     caja.textContent = status;
@@ -253,7 +266,9 @@ FO_HTML = """<!DOCTYPE html>
                 const busy = (status === 'WAITING' || status === 'APPROVED');
                 document.getElementById('btnEnviar').disabled = busy;
             } catch (err) {
-                console.error(err);
+                const problema = document.getElementById('cajaProblema');
+                problema.textContent = 'La aplicacion del operario no responde. Reintentando...';
+                problema.style.display = 'block';
             }
         }
 
@@ -344,6 +359,10 @@ class FieldOperatorApp:
 
         self.running = True
         self.producer = None
+        self.kafka_ok = None
+        self.central_problem = None      # aviso visible cuando no se puede hablar con la Central
+        self.last_central_msg = 0.0
+        self.seen_responses = kconfig.SeenMessages()
 
         # Socket de autenticación con Central
         self.auth_sock = None
@@ -389,6 +408,7 @@ class FieldOperatorApp:
             "status": self.current_status,
             "current_ws": self.current_ws_id,
             "telemetry": telem,
+            "problem": "Imposible conectar con Kafka. Se reintentará automáticamente." if self.kafka_ok is False else self.central_problem,
             "events": evs,
         }
 
@@ -421,13 +441,11 @@ class FieldOperatorApp:
             return True
 
         retries = 0
-        max_retries = 10
-        while retries < max_retries:
+        while self.running:
             try:
                 logger.info(f"Conectando al servidor de autenticación de Central en "
                             f"{self.central_auth_host}:{self.central_auth_port}...")
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.connect((self.central_auth_host, self.central_auth_port))
+                s = socket.create_connection((self.central_auth_host, self.central_auth_port), timeout=8)
 
                 # Enviar trama de autenticación
                 auth_payload = f"AUTH{protocol.DELIMITER}{self.operator_id}"
@@ -454,11 +472,34 @@ class FieldOperatorApp:
             except Exception as e:
                 retries += 1
                 logger.warning(f"No se pudo conectar a Central para autenticar "
-                               f"({retries}/{max_retries}): {e}. Reintentando en 3s...")
+                               f"(intento {retries}): {e}. Reintentando en 3s...")
+                if retries == 1:
+                    self.add_event("INFO", "Imposible conectar con WM_Central. Reintentando...")
                 time.sleep(3)
-
-        logger.error("No se pudo autenticar con Central tras varios intentos. Abortando.")
         return False
+
+    def auth_keepalive_loop(self):
+        """Si la Central cae, el socket se cierra: se vuelve a autenticar cuando regrese."""
+        while self.running:
+            sock = self.auth_sock
+            if sock is None:
+                return
+            try:
+                readable, _, _ = select.select([sock], [], [], 3.0)
+                if not readable or sock.recv(1):
+                    continue
+            except (OSError, ValueError):
+                pass
+            if self.auth_sock is not sock:
+                return   # sesión cerrada por el propio operario
+            logger.warning("Conexión con WM_Central perdida. Reintentando la autenticación...")
+            self.add_event("INFO", "Imposible conectar con WM_Central. Reintentando...")
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if not self.authenticate_socket():
+                return
 
     def logout_socket(self):
         """Envia LOGOUT a Central y cierra el socket de autenticación."""
@@ -475,9 +516,27 @@ class FieldOperatorApp:
                     logger.info("Sesión de socket cerrada correctamente.")
 
 
+    def _on_kafka_state(self, ok: bool):
+        if not ok:
+            self.add_event("INFO", "Imposible conectar con Kafka. Se reintentará automáticamente.")
+        elif self.kafka_ok is False:
+            self.add_event("OK", "Conexión con Kafka restaurada.")
+        self.kafka_ok = ok
+
+    def _set_central_problem(self, problem):
+        if problem == self.central_problem:
+            return
+        if problem:
+            print(f"\n   ⚠️ {problem}")
+            self.add_event("INFO", problem)
+        else:
+            print("\n   ✅ Conexión con WM_Central restaurada.")
+            self.add_event("OK", "Conexión con WM_Central restaurada.")
+        self.central_problem = problem
+
     def start_kafka(self):
         logger.info(f"Conectando al broker Kafka en {self.kafka_broker}...")
-        self.producer = kconfig.create_producer(self.kafka_broker)
+        self.producer = kconfig.ResilientProducer(self.kafka_broker, on_state=self._on_kafka_state)
 
         # Hilos consumidores: respuestas de Central y telemetría de WS
         t_resp = threading.Thread(target=self.responses_consumer_loop, daemon=True)
@@ -510,21 +569,26 @@ class FieldOperatorApp:
                 time.sleep(2)
 
         # Esperar hasta que el broker asigne particiones al grupo
+        pending = []
         while self.running and not consumer.assignment():
-            consumer.poll(timeout_ms=200)
+            try:
+                pending.extend(r for msgs in consumer.poll(timeout_ms=200).values() for r in msgs)
+            except Exception as e:
+                logger.warning(f"Esperando a Kafka: {e}")
+                time.sleep(1)
 
         self.consumer_ready.set()
         logger.info(f"Consumidor de respuestas listo (group={fixed_group_id}) y particiones asignadas para {self.operator_id}")
 
         while self.running:
             try:
-                msg_batch = consumer.poll(timeout_ms=500)
-                for tp, messages in msg_batch.items():
-                    for record in messages:
-                        data = record.value
-                        # Filtrar solo mensajes dirigidos a este operario
-                        if data.get("operator_id") == self.operator_id:
-                            self.handle_central_response(data)
+                records = pending + [r for msgs in consumer.poll(timeout_ms=500).values() for r in msgs]
+                pending = []
+                for record in records:
+                    data = record.value
+                    # Filtrar solo mensajes dirigidos a este operario
+                    if isinstance(data, dict) and data.get("operator_id") == self.operator_id:
+                        self.handle_central_response(data)
             except Exception as e:
                 logger.error(f"Error en recepción de respuestas: {e}")
                 time.sleep(1)
@@ -552,6 +616,8 @@ class FieldOperatorApp:
                 for tp, messages in msg_batch.items():
                     for record in messages:
                         data = record.value
+                        if not isinstance(data, dict):
+                            continue
                         op_id = data.get("operator_id")
                         ws_id = data.get("ws_id")
                         event = data.get("event")
@@ -579,6 +645,11 @@ class FieldOperatorApp:
         extra  = data.get("data", {})
         req_id = extra.get("request_id")
 
+        if status != "TELEMETRY" and self.seen_responses.is_repeated((status, data.get("timestamp"))):
+            return
+        self.last_central_msg = time.monotonic()
+        self._set_central_problem(None)
+
         # Descartar respuestas de solicitudes pasadas
         if self.current_request_id and req_id and req_id != self.current_request_id:
             return
@@ -588,7 +659,8 @@ class FieldOperatorApp:
             self.add_event("INFO", msg)
 
         elif status == "TELEMETRY":
-            if ws_id == self.current_ws_id:
+            # Tras reiniciar el operario no hay petición local, pero su riego puede seguir en curso
+            if ws_id == self.current_ws_id or (self.current_ws_id is None and self.current_status == "APPROVED"):
                 flow = extra.get("flow", 0.0)
                 vol  = extra.get("accumulated_vol", 0.0)
                 rem  = extra.get("remaining", 0)
@@ -615,7 +687,17 @@ class FieldOperatorApp:
             self.current_service_result = "REJECTED"
             self.current_service_event.set()
 
+        elif status == "FAULT":
+            print(f"\n   ⚠️ [AVERÍA] {msg}")
+            self.current_status = "FAULT"
+            self.add_event("RECHAZADO", f"{ws_id}: {msg}")
+            with self.telem_lock:
+                self.last_telemetry = None
+            self.current_service_result = "FAULT"
+            self.current_service_event.set()
+
         elif status == "FINISHED":
+            aborted = extra.get("status") == "ABORTED"
             vol = extra.get("total_volume_liters", 0.0)
             dur = extra.get("duration_sec", 0)
             print("\n\n" + "=" * 65)
@@ -624,8 +706,8 @@ class FieldOperatorApp:
             print(f"   * Volumen Consumido : {vol:.2f} Litros")
             print(f"   * Tiempo Empleado   : {dur} segundos")
             print("=" * 65 + "\n")
-            self.current_status = "FINISHED"
-            self.add_event("FINALIZADO", f"{ws_id}: {vol:.2f} L en {dur}s")
+            self.current_status = "ABORTED" if aborted else "FINISHED"
+            self.add_event("FINALIZADO", f"{ws_id}: {vol:.2f} L en {dur}s" + (" (riego interrumpido)" if aborted else ""))
             with self.telem_lock:
                 self.last_telemetry = None
             self.current_service_result = "FINISHED"
@@ -655,21 +737,32 @@ class FieldOperatorApp:
 
         print(f"\n📤 [SOLICITUD] Enviando petición a CENTRAL para estación '{ws_id}' ({duration_sec}s)...")
         self.add_event("SOLICITUD", f"Petición a {ws_id} ({duration_sec}s)")
-        try:
-            self.producer.send(kconfig.TOPIC_REQUESTS, req_payload)
-            self.producer.flush()
-        except Exception as e:
-            logger.error(f"Error enviando petición a Kafka: {e}")
-            self.current_status = "IDLE"
+        sent = self.producer.send(kconfig.TOPIC_REQUESTS, req_payload, ttl=8) if self.producer else None
+        if not sent or not sent.wait(20):
+            print("   ❌ Imposible conectar con Kafka. Inténtalo de nuevo más tarde.")
+            self.add_event("RECHAZADO", "Petición no enviada: imposible conectar con Kafka.")
+            self.current_ws_id = None
+            self.current_status = "ERROR"
             return "ERROR"
 
-        # Esperar hasta que concluya el servicio (aprobación -> telemetría -> fin o rechazo)
-        self.current_service_event.wait(timeout=duration_sec + 35)
+        # Esperar hasta que concluya el servicio (aprobación -> telemetría -> fin o rechazo),
+        # avisando si la Central deja de responder
+        sent_at = time.monotonic()
+        while time.monotonic() - sent_at < duration_sec + 35 and not self.current_service_event.wait(1.0):
+            silence = time.monotonic() - max(self.last_central_msg, sent_at)
+            if self.current_status == "WAITING" and silence > CENTRAL_REPLY_TIMEOUT_S:
+                self._set_central_problem("Imposible conectar con WM_Central: la petición no ha sido atendida.")
+                self.current_ws_id = None
+                self.current_status = "ERROR"
+                return "ERROR"
+            if self.current_status == "APPROVED" and silence > TELEMETRY_SILENCE_S:
+                self._set_central_problem("Imposible conectar con WM_Central. El riego en curso continúa; "
+                                          "verás el resultado cuando se recupere.")
 
         result = self.current_service_result or "TIMEOUT"
         self.current_ws_id = None
-        if result in ("FINISHED", "REJECTED", "TIMEOUT"):
-            self.current_status = result if result != "TIMEOUT" else "IDLE"
+        if result == "TIMEOUT":
+            self.current_status = "IDLE"
         return result
 
     def run_batch_file(self):
@@ -725,7 +818,13 @@ class FieldOperatorApp:
             print("  2. Ver ayuda / instrucciones")
             print("  3. Salir")
             print("=" * 50)
-            choice = input("Selecciona una opción (1-3): ").strip()
+            try:
+                choice = input("Selecciona una opción (1-3): ").strip()
+            except EOFError:
+                # Contenedor sin consola: se sigue atendiendo por el panel web
+                while self.running:
+                    time.sleep(5)
+                return
 
             if choice == '1':
                 ws_id = input("Introduce ID de la estación (ej: WS-01, WS-02): ").strip().upper()
@@ -765,6 +864,7 @@ class FieldOperatorApp:
             print(f"\n❌ Autenticación fallida. El operario {self.operator_id} no puede operar.")
             return
 
+        threading.Thread(target=self.auth_keepalive_loop, daemon=True).start()
         print(f"✅ Operario {self.operator_id} autenticado. Conectando a Kafka...")
 
         # 2. Conectar a Kafka

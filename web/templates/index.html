@@ -40,6 +40,7 @@
 </head>
 <body>
     <h1>Sistema Central de Control de Riego - WM_Central</h1>
+    <div id="cajaProblema" style="display:none;white-space:pre-line;background:#f8d7da;border:1px solid #aa6666;color:#721c24;padding:8px 10px;font-size:12px;margin:8px 0;"></div>
     <div class="subtitulo">Panel de gestion y monitorizacion de estaciones distribuidas</div>
     <div class="info-red">
         Broker Kafka: <strong>caboose.proxy.rlwy.net:37367</strong> (Escucha interna: 9092) &nbsp;|&nbsp;
@@ -106,12 +107,27 @@
             fetch('/api/status')
                 .then(function(res) { return res.json(); })
                 .then(function(data) {
+                    mostrarProblemas(data.services || {});
                     actualizarTabla(data.stations || []);
                     actualizarResumen(data.stations || []);
                     actualizarLogs(data.logs || []);
                     actualizarAuditoria(data.audit_logs || []);
                 })
-                .catch(function(err) { console.error("Error al obtener datos:", err); });
+                .catch(function(err) { ponerAviso(['WM_Central no responde. Reintentando...']); });
+        }
+        function ponerAviso(lineas) {
+            var el=document.getElementById('cajaProblema');
+            el.innerText=lineas.join('\n');
+            el.style.display=lineas.length?'block':'none';
+        }
+        function mostrarProblemas(s) {
+            var textos={
+                kafka:'Kafka no disponible: las peticiones de riego esperan a que vuelva.',
+                registry:'WM_Registry no responde: no se admiten altas nuevas; el riego continua.',
+                wm_w:'WM_W no responde: no se reciben alertas de clima; el riego continua.',
+                openweather:'Imposible acceder al clima. Conexion con OpenWeather no disponible.'
+            };
+            ponerAviso(Object.keys(textos).filter(function(k){return s[k]===false;}).map(function(k){return textos[k];}));
         }
         function actualizarResumen(stations) {
             var total=stations.length, disp=0, reg=0, fuga=0, fuera=0, desc=0;
@@ -134,7 +150,7 @@
             switch(status) {
                 case 'AVAILABLE': return '<span class="estado estado-disponible">DISPONIBLE</span>';
                 case 'WATERING':  return '<span class="estado estado-regando">REGANDO</span>';
-                case 'LEAK':      return '<span class="estado estado-fuga">FUGA</span>';
+                case 'LEAK':      return '<span class="estado estado-fuga">FUGA / AVERIADA</span>';
                 case 'OUT_OF_SERVICE': return '<span class="estado estado-bloqueada">FUERA DE SERVICIO</span>';
                 default: return '<span class="estado estado-desconectada">DESCONECTADA</span>';
             }

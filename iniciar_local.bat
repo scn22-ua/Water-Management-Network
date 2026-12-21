@@ -8,7 +8,7 @@ if not exist .env.local (
 if not exist certs mkdir certs
 if not exist logs mkdir logs
 if not exist ws_creds mkdir ws_creds
-docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up -d --build kafka wm_registry wm_central wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02 wm_fo_01 %*
+docker compose --env-file .env.local -f docker-compose.yml -f docker-compose.local.yml up -d --build kafka wm_registry wm_central wm_api_central wm_front wm_w wm_ws_m_01 wm_ws_e_01 wm_ws_m_02 wm_ws_e_02 wm_fo_01 %*
 if errorlevel 1 (pause & exit /b 1)
 echo.
 echo Listo. Front: https://localhost:8080   Central: https://localhost:3000   Clima: http://localhost:5000   WS-01: http://localhost:3001

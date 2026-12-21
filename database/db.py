@@ -413,6 +413,17 @@ def log_watering_event(ws_id: str, operator_id: str, start_time: str, end_time: 
         conn.close()
 
 
+def watering_already_logged(ws_id: str, start_time: str, db_path: str = DB_FILE) -> bool:
+    """True si ese riego (estación + instante de inicio) ya está en el historial."""
+    with _lock:
+        conn = get_connection(db_path)
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM watering_logs WHERE ws_id = ? AND start_time = ? LIMIT 1", (ws_id, start_time))
+        found = cursor.fetchone() is not None
+        conn.close()
+        return found
+
+
 def get_recent_logs(limit: int = 20, db_path: str = DB_FILE) -> List[Dict[str, Any]]:
     with _lock:
         conn = get_connection(db_path)

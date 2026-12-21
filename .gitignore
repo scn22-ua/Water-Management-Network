@@ -20,3 +20,4 @@ postman/*LOCAL_con_clave*
 postman/collections/
 postman/environments/
 postman/globals/
+ws_state/
