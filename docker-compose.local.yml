@@ -105,6 +105,30 @@ services:
   wm_ws_m_14: *ws_creds_local
   wm_ws_m_15: *ws_creds_local
 
+  # Operarios: en local la Central es accesible, así que se autentican por socket (puerto 9001)
+  # y salen como CONECTADO en el Front. docker-compose.yml lo omite porque Railway no expone ese puerto.
+  wm_fo_01:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-01 --web-port 4001
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_02:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-02 --web-port 4002
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_03:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-03 --web-port 4003
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_04:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-04 --web-port 4004
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_05:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-05 --web-port 4005
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_06:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-06 --web-port 4006
+    environment: [SKIP_FO_AUTH=0]
+  wm_fo_07:
+    command: python -u WM_FO.py ${KAFKA_BROKER} wm_central:9001 FO-07 --web-port 4007
+    environment: [SKIP_FO_AUTH=0]
+
 volumes:
   central_data:
   registry_data:

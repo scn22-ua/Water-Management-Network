@@ -37,6 +37,8 @@ Parar todo: `docker compose --env-file .env.local -f docker-compose.yml -f docke
 
 Para el despliegue distribuido con Railway (Kafka, Central, Registry y Front en la nube) copia
 `.env.example` a `.env`, rellénalo y sigue [DESPLIEGUE.md](DESPLIEGUE.md) y [RAILWAY.md](RAILWAY.md).
+Con el `.env` relleno, `iniciar_railway.bat` arranca en el PC 3 estaciones, 3 operarios y WM_W conectados a Railway.
+`iniciar_local.bat`, en cambio, conecta todo a la Central del propio PC y no aparece nada en Railway.
 
 Es un sistema para controlar y simular el riego de diferentes estaciones.
 
