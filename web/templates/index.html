@@ -169,7 +169,7 @@
             for(var i=0;i<stations.length;i++) {
                 var s=stations[i];
                 var wsPort=calcularPuertoWs(s.id);
-                var segTxt=(s.registered?'REG':'NO-REG')+' / '+(s.sym_key?'CLAVE OK':'SIN CLAVE');
+                var segTxt=(s.registered?'REG':'NO-REG')+' / '+(s.has_sym_key?'CLAVE OK':'SIN CLAVE');
                 var tempTxt=(s.weather_temp!==null&&s.weather_temp!==undefined)?Number(s.weather_temp).toFixed(1)+' C':'-';
                 var climaTxt=(s.city||'Alicante')+': '+tempTxt+(s.weather_alert?' [ALERTA]':'');
                 html+='<tr>';

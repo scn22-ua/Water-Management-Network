@@ -41,7 +41,7 @@ import common.kafka_config as kconfig
 import common.crypto_utils as crypto_utils
 import common.registry_tls as registry_tls
 import database.db as db
-from API_Central import api_central_bp, bind_central
+from API_Central import api_central_bp, bind_central, _serialize_station
 from common.api_auth import require_api_key, int_arg
 
 logging.basicConfig(
@@ -921,7 +921,8 @@ def index():
 def api_status():
     if not central_instance:
         return jsonify({"error": "Central no lista"}), 500
-    stations = db.get_all_stations()
+    # Ruta pública: nunca se devuelven ni la clave AES ni el token de las WS
+    stations = [_serialize_station(s) for s in db.get_all_stations()]
     with central_instance.events_lock:
         logs = list(central_instance.recent_events)
     audit_logs = db.get_audit_logs(limit=25)
